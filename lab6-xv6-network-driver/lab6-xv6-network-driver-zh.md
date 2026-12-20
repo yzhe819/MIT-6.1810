@@ -16,7 +16,7 @@ $ make clean
 
 ## 背景
 
-开始编码前，建议先复习 [xv6 book](xv6/book-riscv-rev5.pdf) 第 6 章（中断与设备驱动）。
+开始编码前，建议先复习 [xv6 book](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf) 第 6 章（中断与设备驱动）。
 
 本实验使用 E1000 网络设备。对 xv6（和你编写的驱动）来说，它看起来像是连在真实以太网 LAN 上的真实硬件。实际上，E1000 与 LAN 都由 QEMU 仿真：
 
@@ -50,7 +50,7 @@ tcpdump -XXnr packets.pcap
 
 当 `make grade` 通过 **txone** 与 **rxone** 测试时，此部分完成。
 
-实现过程中建议查阅 Intel E1000 [Software Developer's Manual](readings/8254x_GBe_SDM.pdf)，重点：
+实现过程中建议查阅 Intel E1000 [Software Developer's Manual](https://pdos.csail.mit.edu/6.1810/2025/readings/8254x_GBe_SDM.pdf)，重点：
 
 - 3.2 节：接收流程（跳过 3.2.8 与 3.2.9）
 - 3.3.1/3.3.2/3.3.3 与 3.4 节：发送流程

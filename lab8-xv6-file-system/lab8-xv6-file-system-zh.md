@@ -4,7 +4,7 @@
 
 本实验需要你在 xv6 文件系统中实现两项能力：**大文件支持**与**符号链接（symlink）**。
 
-开始编码前，请阅读 [xv6 手册](xv6/book-riscv-rev5.pdf) 的 **第 10 章：File system**，并结合对应源码理解实现。
+开始编码前，请阅读 [xv6 手册](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf) 的 **第 10 章：File system**，并结合对应源码理解实现。
 
 获取实验代码并切换分支：
 

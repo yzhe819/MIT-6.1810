@@ -26,7 +26,10 @@ MIT 6.1810 是麻省理工学院计算机科学系的操作系统课程，其前
 
 ## 快速导航
 
-如果你是初次接触本课程，建议从这里开始。一切关于 Lab 的内容均可在此找到。
+如果你是初次接触本课程，建议从这里开始。一切关于 Lab 的内容均可在此找到：
+
+- [环境搭建指南](./6.1810-tools-setup-guide/6.1810-tools-setup-guide-zh.md) · [Tools Setup Guide](./6.1810-tools-setup-guide/6.1810-tools-setup-guide.md)
+- [Lab 指引](./6.1810-lab-guidance/6.1810-lab-guidance-zh.md) · [Lab Guidance](./6.1810-lab-guidance/6.1810-lab-guidance.md)
 
 ### 实验中文题解
 
@@ -61,7 +64,7 @@ MIT 6.1810 是麻省理工学院计算机科学系的操作系统课程，其前
 
 ## 项目结构
 
-所有 Lab 基于同一个代码仓库，每个实验对应一个独立分支：
+所有 Lab 基于同一个代码仓库，每个实验对应一个独立分支（`xv6-riscv/` 目录通过 git submodule 关联上游 `mit-pdos/xv6-riscv` 源码作参考）：
 
 ```text
 yzhe819/MIT-6.1810/
@@ -79,6 +82,19 @@ yzhe819/MIT-6.1810/
 └── mmap      Lab 9: Mmap                  ✓ 2026-07-19
 ```
 
+克隆仓库（含 `xv6-riscv` 子模块）并切换到具体实验代码分支：
+
+```bash
+git clone --recursive https://github.com/yzhe819/MIT-6.1810.git
+cd MIT-6.1810
+
+# 若已普通 clone，可补拉子模块：
+git submodule update --init --recursive
+
+# 切换到对应实验分支（例如 Lab 1：util）：
+git checkout util
+```
+
 ---
 
 ## 课程资源
@@ -89,7 +105,6 @@ yzhe819/MIT-6.1810/
 * xv6 Source Booklet：https://pdos.csail.mit.edu/6.1810/2025/xv6/xv6-src-booklet-rev5.pdf
 
 ---
-
 
 > The xv6 operating system is developed and maintained by MIT PDOS Lab.
 >

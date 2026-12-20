@@ -4,7 +4,7 @@
 
 本实验将带你探索页表，并通过修改页表实现一些常见的操作系统功能。
 
-在开始编码之前，请先阅读 [xv6 手册](xv6/book-riscv-rev5.pdf)第 3 章，以及以下相关文件：
+在开始编码之前，请先阅读 [xv6 手册](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf)第 3 章，以及以下相关文件：
 
 - `kernel/memlayout.h`：描述内存布局。
 - `kernel/vm.c`：包含大部分虚拟内存（VM）代码。

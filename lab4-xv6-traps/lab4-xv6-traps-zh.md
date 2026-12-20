@@ -4,7 +4,7 @@
 
 本实验将探索系统调用如何通过 trap 机制实现。你会先完成一个与栈相关的热身练习，然后实现一个用户态 trap 处理的示例。
 
-开始编码前，请阅读 [xv6 手册](xv6/book-riscv-rev5.pdf)第 4 章，以及以下相关源码：
+开始编码前，请阅读 [xv6 手册](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf)第 4 章，以及以下相关源码：
 
 - `kernel/trampoline.S`：负责用户态与内核态切换的汇编代码
 - `kernel/trap.c`：处理所有中断的代码
@@ -23,7 +23,7 @@ $ make clean
 
 理解一些 RISC-V 汇编知识在本实验中很重要（你在 6.1910 / 6.004 中已经接触过）。在 xv6 仓库中有一个文件 `user/call.c`。执行 `make fs.img` 时会编译它，并在 `user/call.asm` 生成可读的汇编版本。
 
-阅读 `call.asm` 中函数 `g`、`f`、`main` 的代码。RISC-V 指令手册可在[参考页面](reference.html)找到。请把下面问题写入 `answers-traps.txt`：
+阅读 `call.asm` 中函数 `g`、`f`、`main` 的代码。RISC-V 指令手册可在[参考页面](https://pdos.csail.mit.edu/6.1810/2025/reference.html)找到。请把下面问题写入 `answers-traps.txt`：
 
 1. 函数参数放在哪些寄存器中？例如，`main` 调用 `printf` 时参数 `13` 位于哪个寄存器？
 2. 在 `main` 的汇编代码中，调用函数 `f` 的位置在哪里？调用 `g` 的位置在哪里？（提示：编译器可能会内联函数。）

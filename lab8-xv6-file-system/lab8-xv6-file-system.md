@@ -4,7 +4,7 @@
 
 In this lab you will add **large-file support** and **symbolic links** to the xv6 file system.
 
-Before coding, read **Chapter 10: File system** in the [xv6 book](xv6/book-riscv-rev5.pdf) and review the related source code.
+Before coding, read **Chapter 10: File system** in the [xv6 book](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf) and review the related source code.
 
 Fetch the lab source and switch branch:
 

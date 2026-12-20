@@ -368,7 +368,7 @@ vmprint(pagetable_t pagetable) {
 
 回到题目问题（分析 `vmprint` 输出的叶子页及其与 `print_pgtbl()` 的关系）：
 
-- **叶子页与权限**：`pgtbltest` 在 `ugetpid_test` 之后通过 `kpgtbl()` 调用 `vmprint(p->pagetable)`，打印出的第 3 层（`.. .. ..`）叶子 PTE 共 8 项——与前文 `print_pgtbl()` 看到的 7 个有效页（`0x0`/`0x1000` 用户代码段 `V|R|X|U`、`0x2000` 数据段 `V|R|W|U`、`0x3000` 栈保护页 `V|R|W` 无 `PTE_U`、`0x4000` 用户栈 `V|R|W|U`、`0x3fffffe000` `TRAPFRAME` `V|R|W`、`0x3ffffff000` `TRAMPOLINE` `V|R|X`）一一对应，并**多出刚映射好的 `0x3fffffd000`（`USYSCALL`，`V|R|U`，用户只读，经 `ugetpid_test` 读取后带上 `A` 位）**，同时 `0x2000` 因 `ugetpid_test` 写入全局变量而带上 `A|D` 位。
+- **叶子页与权限**：`pgtbltest` 在 `ugetpid_test` 之后通过 `kpgtbl()` 调用 `vmprint(p->pagetable)`，打印出的第 3 层（`.. .. ..`）叶子 PTE 共 8 项——与前文 `print_pgtbl()` 看到的 7 个有效页（`0x0`/`0x1000` 用户代码段 `V|R|X|U`、`0x2000` 数据段 `V|R|W|U`、`0x3000` 栈保护页 `V|R|W` 无 `PTE_U`、`0x4000` 用户栈 `V|R|W|U`、`0x3fffffe000` `TRAPFRAME` `V|R|W`、`0x3ffffff000` `TRAMPOLINE` `V|R|X`）一一对应，并**多出刚映射好的 `0x3fffffd000`（`USYSCALL`，`V|R|U`，用户只读；其在父进程 `pgtbltest` 页表中的低位为 `0x13`，`PTE_A` 仍为 `0`，因为 `ugetpid_test()` 是在 `fork` 出的子进程里调用 `ugetpid()` 而非父进程直接读取）**，同时 `0x2000` 因 `ugetpid_test` 写入全局变量而带上 `A|D` 位。
 - **与 `print_pgtbl()` 的区别**：`print_pgtbl()` 只按固定虚拟地址探测首尾各 10 页（含未映射的 `0x0` 项），而 `vmprint()` 跳过空表项并递归打印整个 Sv39 页表树，额外展示出低位仅含 `PTE_V`（`R=W=X=0`）的中间页表项：顶层 L2 只占用了第 `0` 项（`0x0`，低地址用户段）与第 `255` 项（`0x3fc0000000` → L1 第 `511` 项 `0x3fffe00000`，高地址的 `USYSCALL`/`TRAPFRAME`/`TRAMPOLINE`）。
 
 ## Use superpages (moderate/hard)

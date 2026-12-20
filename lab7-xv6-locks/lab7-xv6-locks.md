@@ -4,7 +4,7 @@
 
 In this lab you'll gain experience in re-designing code to increase parallelism. A common symptom of poor parallelism on multi-core machines is high lock contention. Improving parallelism often requires changes to both data structures and locking strategy. You will do this for the xv6 memory allocator and for a read-write lock implementation.
 
-Before writing code, read the following from the [xv6 book](xv6/book-riscv-rev5.pdf):
+Before writing code, read the following from the [xv6 book](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf):
 
 - Chapter 7: **Locking**
 - Section 3.5: **Code: Physical memory allocator**

@@ -4,7 +4,7 @@
 
 In this lab you will explore page tables and modify them to implement common OS features.
 
-Before you start coding, read Chapter 3 of the [xv6 book](xv6/book-riscv-rev5.pdf), and related files:
+Before you start coding, read Chapter 3 of the [xv6 book](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf), and related files:
 
 - `kernel/memlayout.h`, which captures the layout of memory.
 - `kernel/vm.c`, which contains most virtual memory (VM) code.

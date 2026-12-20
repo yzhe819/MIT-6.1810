@@ -250,7 +250,6 @@ UPROGS += \
 	$U/_call\
 	$U/_bttest\
 	$U/_alarmtest
-endif
 ```
 
 Next, add the user-space function prototypes to `user/user.h`:
@@ -267,7 +266,7 @@ int sigreturn(void);
 
 Append the system call entries to the end of `user/usys.pl`:
 
-```pl
+```perl
 entry("sigalarm");
 entry("sigreturn");
 ```

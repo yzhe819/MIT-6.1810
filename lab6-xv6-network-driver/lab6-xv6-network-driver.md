@@ -16,7 +16,7 @@ $ make clean
 
 ## Background
 
-Before coding, it is useful to review Chapter 6 (Interrupts and device drivers) in the [xv6 book](xv6/book-riscv-rev5.pdf).
+Before coding, it is useful to review Chapter 6 (Interrupts and device drivers) in the [xv6 book](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf).
 
 You will use an E1000 network device. To xv6 and your driver, it appears to be real hardware on a real Ethernet LAN. In fact, QEMU emulates both the E1000 and the LAN. On this emulated LAN:
 
@@ -50,7 +50,7 @@ Your job is to complete `e1000_transmit()` and `e1000_recv()` in `kernel/e1000.c
 
 You are done with this part when `make grade` passes tests **txone** and **rxone**.
 
-When writing code, refer to Intel E1000 [Software Developer's Manual](readings/8254x_GBe_SDM.pdf), especially:
+When writing code, refer to Intel E1000 [Software Developer's Manual](https://pdos.csail.mit.edu/6.1810/2025/readings/8254x_GBe_SDM.pdf), especially:
 
 - Section 3.2 for receive (skip 3.2.8 and 3.2.9)
 - Sections 3.3.1/3.3.2/3.3.3 and 3.4 for transmit

@@ -250,7 +250,6 @@ UPROGS += \
 	$U/_call\
 	$U/_bttest\
 	$U/_alarmtest
-endif
 ```
 
 随后在 `user/user.h` 中添加相应的函数声明：
@@ -267,7 +266,7 @@ int sigreturn(void);
 
 再在 `user/usys.pl` 文件末尾添加系统调用入口：
 
-```pl
+```perl
 entry("sigalarm");
 entry("sigreturn");
 ```

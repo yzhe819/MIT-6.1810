@@ -4,7 +4,7 @@
 
 This lab explores how system calls are implemented using traps. You will first do a warm-up exercise with stacks and then implement an example of user-level trap handling.
 
-Before you start coding, read Chapter 4 of the [xv6 book](xv6/book-riscv-rev5.pdf), and related source files:
+Before you start coding, read Chapter 4 of the [xv6 book](https://pdos.csail.mit.edu/6.1810/2025/xv6/book-riscv-rev5.pdf), and related source files:
 
 - `kernel/trampoline.S`: the assembly involved in changing from user space to kernel space and back
 - `kernel/trap.c`: code handling all interrupts
@@ -23,7 +23,7 @@ $ make clean
 
 It is important to understand some RISC-V assembly, which you were exposed to in 6.1910 (6.004). There is a file `user/call.c` in your xv6 repo. `make fs.img` compiles it and also produces a readable assembly version of the program in `user/call.asm`.
 
-Read the code in `call.asm` for the functions `g`, `f`, and `main`. The instruction manual for RISC-V is on the [reference page](reference.html). Answer the following questions in `answers-traps.txt`:
+Read the code in `call.asm` for the functions `g`, `f`, and `main`. The instruction manual for RISC-V is on the [reference page](https://pdos.csail.mit.edu/6.1810/2025/reference.html). Answer the following questions in `answers-traps.txt`:
 
 1. Which registers contain arguments to functions? For example, which register holds `13` in `main`'s call to `printf`?
 2. Where is the call to function `f` in the assembly code for `main`? Where is the call to `g`? (Hint: the compiler may inline functions.)

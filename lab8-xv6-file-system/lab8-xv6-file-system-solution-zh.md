@@ -265,7 +265,7 @@ int symlink(char *target, char *path);
 
 还有 `user/usys.pl`：
 
-```pl
+```perl
 entry("dup");
 entry("getpid");
 entry("sbrk");
