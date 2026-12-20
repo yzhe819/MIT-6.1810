@@ -1,5 +1,7 @@
 # Lab 8 实验报告
 
+[English](./lab8-xv6-file-system-solution.md) · [中文](./lab8-xv6-file-system-solution-zh.md)
+
 **目标简述：** 为 xv6 文件系统加入二级间接块支持以实现大文件，并实现符号链接（`symlink`）及 `open()` 的跟随/不跟随语义。
 
 **实验难度：** `large files` (hard) · `symbolic links` (moderate)

@@ -1,5 +1,7 @@
 # Lab 9 实验报告
 
+[English](./lab9-xv6-mmap-solution.md) · [中文](./lab9-xv6-mmap-solution-zh.md)
+
 **目标简述：** 在 xv6 中实现基于文件的懒加载内存映射（`mmap`/`munmap`），包括 VMA 管理、缺页触发分配与读入、共享映射回写，以及 `fork`/`exit` 下的映射处理。
 
 **实验难度：** `mmap/munmap` (hard) · `VMA + 缺页处理路径` (hard)

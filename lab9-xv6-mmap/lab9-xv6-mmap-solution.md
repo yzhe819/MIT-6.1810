@@ -574,7 +574,7 @@ kfork(void)
 }
 ```
 
-## Lab 9 full test
+## Lab 9 Full Test
 
 After finishing all parts, run the full Lab 9 grading suite to verify correctness:
 

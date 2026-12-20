@@ -1,5 +1,7 @@
 # Lab 7 实验报告
 
+[English](./lab7-xv6-locks-solution.md) · [中文](./lab7-xv6-locks-solution-zh.md)
+
 **目标简述：** 重构内存分配器以降低锁竞争（`kalloc`/`kfree` 每核空闲链表 + stealing），并在 xv6 中实现写者优先的读写自旋锁。
 
 **实验难度：** `memory allocator` (hard) · `read-write lock` (moderate/hard)

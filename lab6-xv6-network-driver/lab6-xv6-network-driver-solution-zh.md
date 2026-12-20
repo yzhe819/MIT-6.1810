@@ -1,5 +1,7 @@
 # Lab 6 实验报告
 
+[English](./lab6-xv6-network-driver-solution.md) · [中文](./lab6-xv6-network-driver-solution-zh.md)
+
 **目标简述：** 实现 E1000 收发驱动路径，并补全 xv6 网络栈 UDP 接收路径（`ip_rx`、`sys_recv`、`sys_bind`）。
 
 **实验难度：** `part one: nic` · `part two: udp receive`
