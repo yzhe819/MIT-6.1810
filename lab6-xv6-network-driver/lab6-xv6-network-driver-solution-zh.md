@@ -8,11 +8,13 @@
 
 网络这一章相对独立，与前面的 OS lab 风格有点不同：network 部分有许多约定俗成的实现细节，且与内存管理、`pagetable` 关系不大。之前积累的经验和直觉在本章中帮助不大，不过还是值得完成这个实验。
 
-## Part one: NIC
+## Part One: NIC
 
-这一部分需要在 `kernel/e1000.c` 中实现两个函数：`e1000_transmit()` 和 `e1000_recv()`。当 `net.c` 调用 `e1000_transmit()` 时，会传入一个已经通过 `kalloc()` 分配好、装有待发送数据的 buffer；而 `e1000_recv()` 则负责把收到的包直接写入内存中的 buffer，用一个接收环形队列（RX ring）管理。
+这一部分需要在 `kernel/e1000.c` 中实现两个函数：`e1000_transmit()` 和 `e1000_recv()`。当 `net.c` 调用 `e1000_transmit()` 时，会传入一个已经通过 `kalloc()` 分配好、装有待发送数据的 buffer；收包时则由网卡通过 DMA 将数据包直接写入接收环形队列（RX ring）中预分配好的内存 buffer，`e1000_recv()` 负责在中断中取出并交给上层处理。
 
-先实现 `e1000_transmit()`。首先需要弄明白两个重点的标识，一个是 `TDT`， 另外一个是 `DD`
+### 实现 `e1000_transmit()`
+
+先实现 `e1000_transmit()`。首先需要弄明白两个重点的标识，一个是 `TDT`，另一个是 `DD`。
 
 ```c
 regs[E1000_TDLEN] = sizeof(tx_ring);
@@ -28,7 +30,7 @@ for (i = 0; i < TX_RING_SIZE; i++) {
 }
 ```
 
-而`status` 字段中的 `E1000_TXD_STAT_DD`，初始化时会被设为 1，说明该值为 1 时代表这些位置是空闲可用的，可以直接填入数据。0 则代表这个正在被使用。
+而 `status` 字段中的 `E1000_TXD_STAT_DD`，初始化时会被设为 1，说明该值为 1 时代表这些位置是空闲可用的，可以直接填入数据。0 则代表这个正在被使用。
 
 此外还需要单独维护一个数组，记录每个位置对应挂载的指针，用于释放内存——例如上一次发送完成的包，可以通过这个数组找到对应指针并释放。数组大小与 `tx_ring` 保持一致即可。
 
@@ -65,7 +67,6 @@ e1000_transmit(char *buf, int len)
   }
 
   if(tx_bufs[tail] != 0){
-    // release the old transmit data (from last round)
     kfree(tx_bufs[tail]);
   }
 
@@ -85,13 +86,13 @@ e1000_transmit(char *buf, int len)
 
 至此 `e1000_transmit()` 部分已经完成。按照提示，需要开启两个命令行窗口：一个运行 `python3 nettest.py txone`，另一个通过 `make qemu` 进入 xv6 系统后运行 `nettest txone` 发送一个数据包。
 
-随后在另一个命令行中运行 `tcpdump -XXnr packets.pcap`，结果类似下图所示，说明发送成功：
+发送成功后，宿主机窗口会打印 `txone: OK`，运行 `tcpdump -XXnr packets.pcap` 也可以看到发往 `10.0.2.2` 的 5 字节 UDP 包（`10.0.2.15.2003 > 10.0.2.2.<port>: UDP, length 5`，载荷为 `txone`）。*（注：此处原误贴了下方 `rxone` 的抓包截图，已移除，待后续重跑 `txone` 补截。）*
 
-![2026-07-12 16.42.41](./2026-07-12%2016.42.41.png)
+### 实现 `e1000_recv()`
 
 接下来看 `e1000_recv()` 的实现。
 
-```
+```c
 regs[E1000_RDT] = RX_RING_SIZE - 1;
 ```
 
@@ -105,7 +106,7 @@ regs[E1000_RDT] = RX_RING_SIZE - 1;
 
 Hint里面提到：由于一次中断可能收到多个包，建议使用 `while` 循环处理这部分逻辑，持续向后索引，直到没有新包为止。
 
-整理一下思路：该函数被调用时，从 `tail+1` 开始处理，这是最后一个 `status` 为 0 的位置（和 `E1000_RXD_STAT_DD` 用位运算确定），说明可以填入新数据；在 `while` 循环中，每取到一个数据包就调用 `net_rx`，处理完成后清空该地址或用 `kalloc` 分配新空间，最后将 `status` 重置为默认值 0，并更新 `tail` 和 `rdt`，在环中向前推进一步。
+整理一下思路：该函数被调用时，从 `(RDT + 1) % RX_RING_SIZE` 开始，将 `status` 与 `E1000_RXD_STAT_DD` 做按位与，检查网卡是否已写入新包（`DD == 1`；该槽位此前 `status` 为 0 以供网卡写入）。在 `while` 循环中，每取到一个包就交给 `net_rx()`（由其负责释放 buffer），再用 `kalloc()` 为该描述符分配新 buffer 并清零 `length`/`csum`，将 `status` 重置为 0，最后更新 `RDT` 和 `tail`，在环中向前推进一步。
 
 ```c
 static void
@@ -142,7 +143,7 @@ e1000_recv(void)
 }
 ```
 
-这样 recv 部分就完成了，同样根据 lab 提示，对新实现的功能进行测试：开启两个命令行窗口，一个运行 `make qemu` 进入操作系统，另一个运行 `nettest.py rxone` 向 xv6 发送数据包，收到数据后系统会自动显示接收成功。
+这样 recv 部分就完成了，同样根据 lab 提示，对新实现的功能进行测试：开启两个命令行窗口，一个运行 `make qemu` 进入操作系统，另一个运行 `python3 nettest.py rxone` 向 xv6 发送数据包，收到数据后系统会自动显示接收成功。
 
 ![2026-07-12 16.42.27](./2026-07-12%2016.42.27.png)
 
@@ -158,9 +159,13 @@ e1000_recv(void)
 
 主要会涉及三个函数：`ip_rx()`、`sys_recv()`、`sys_bind()`。`sys_bind` 用于初始化然后完成端口绑定；`ip_rx` 负责判断收到的包是否为 UDP，以及端口是否匹配已绑定的端口，然后把收到的数据存到队列里面；`sys_recv` 则运行在用户进程侧，从队列中取出 `ip_rx` 存入的数据，并拷贝给用户（拷贝到当前 `proc` 下的内存里面）。
 
-按照惯例，先完成最简单的初始化部分：首先需要维护一个数组，记录哪些端口已被绑定及其使用状态；此外还需要一个 `queue` 存放收到的包，并记录已收到的数量。
+### 数据结构
+
+按照惯例，先完成最简单的初始化部分：在 `kernel/net.h` 中定义 `UDP_MAXPAYLOAD`、`struct udp_pkt` 以及用于记录端口绑定状态和收包环形队列的 `struct binding`：
 
 ```c
+#define UDP_MAXPAYLOAD 2048
+
 struct udp_pkt {
   uint32 sip;
   uint16 sport; // source port
@@ -184,12 +189,13 @@ struct binding {
 };
 ```
 
-这里还新加了一个 `udp_pkt` 结构，是参照原本的 udp 结构改写，额外增加了两个字段：一是 `sip`（数据来源 IP），二是 `payload`（内容数据，即 UDP 的数据部分，不包括 eth/ip/udp 头）。明确知道 payload 大小有系统设定上限，直接用一个数组来存数据；后续会用 `kalloc` 新分配一块内存，然后数据拷贝进去，再释放原来的 buffer。
+这里的 `struct udp_pkt` 是参照原本的 `struct udp` 改写的，额外增加了两个字段：一是 `sip`（数据来源 IP），二是固定大小的 `payload[UDP_MAXPAYLOAD]`（UDP 的数据载荷部分，不包括 eth/ip/udp 头；注：`ip_rx()` 实际写入 `ulen` 的是扣除 UDP 头后的载荷长度）。
 
-直接把 binding 相关的数组添加在 `net.c` 中，然后 `sys_bind` 完成绑定。
+### `sys_bind`
+
+在 `kernel/net.c` 中直接声明全局静态存储数组 `bindings[MAX_PORTS]`（每个端口的收包环形队列直接内嵌在数组中），并实现 `sys_bind()` 完成端口绑定：
 
 ```c
-
 // the port list for binding
 struct binding bindings[MAX_PORTS];
 
@@ -230,7 +236,9 @@ sys_bind(void)
 }
 ```
 
-接下来实现 `ip_rx`，整体逻辑为：先用结构体将包中的数据解析出来，然后判断是否为 UDP 类型的请求（只处理 UDP 类型的请求），再从数组中查找匹配绑定的端口，然后在该端口对应的环形队列中找到可存放数据包的位置，写入相关字段，并使用 `memmove` 迁移数据；最后更新 `head` 和 `count` 状态，确保 binding 中的状态更新后。调用 `wakeup` 唤醒等待进程，然后用户那边的sys_recv就会开始工作。（关于这里 `wakeup` 对应的唤醒对象，会在接下来的 `sys_recv` 中提到。）
+### `ip_rx`
+
+接下来在 `kernel/net.c` 中实现 `ip_rx()`，整体逻辑为：先用结构体将包中的数据解析出来，判断是否为 UDP 类型的请求（只处理 UDP 类型的请求），再从 `bindings` 数组中查找匹配绑定的端口，在该端口对应的环形队列中找到可存放数据包的位置，写入相关字段并用 `memmove()` 将载荷直接拷入队列槽位；最后更新 `head` 和 `count` 状态，调用 `wakeup` 唤醒等待进程，用户那边的 `sys_recv` 就会开始工作（关于 `wakeup` 对应的唤醒对象，会在接下来的 `sys_recv` 中提到）。函数末尾调用 `kfree(buf)` 释放 DMA 收包 buffer（非 ARP/IP 包由 `net_rx()` 直接 `kfree()`），`ip_rx()` 内无需额外 `kalloc()`。
 
 ```c
 void
@@ -287,13 +295,15 @@ ip_rx(char *buf, int len)
 }
 ```
 
-最后一步是实现 `sys_recv`。它需要拷贝 src IP、`sport`、payload（最多 `maxlen` 字节），并返回拷贝的字节数；若没有数据包则进入等待。下面是这个方法的传参和返回：
+### `sys_recv`
 
-> recv(short dport, int *src, short *sport, char *buf, int maxlen): This system call returns the payload of a UDP packet that arrives with destination port dport.
+最后一步是在 `kernel/net.c` 中实现 `sys_recv()`。它需要拷贝 src IP、`sport`、payload（最多 `maxlen` 字节），并返回拷贝的字节数；若没有数据包则进入等待。`user/user.h` 中的用户态声明如下（参数依次对应 `dport, src, sport, buf, maxlen`）：
 
 ```c
-recv(short dport, int *src, short *sport, char *buf, int maxlen)
+int recv(uint16, uint32*, uint16*, char *, uint32);
 ```
+
+> This system call returns the payload of a UDP packet that arrives with destination port dport.
 
 直接来看函数实现结果。需要注意的是，`sys_recv` 只需收到**一个** UDP 包就返回，因此除了用于等待的 `while` 之外，不再需要其他循环。
 

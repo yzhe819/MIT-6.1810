@@ -16,11 +16,11 @@
 
 - **懒分配（lazy allocation）**：调用 `mmap` 的时候，并不会真的分配物理内存或读取文件内容，只是在进程的地址空间里"预留"一段区域。真正的物理页分配和文件内容加载，发生在第一次访问这段内存、触发 page fault 之后——也就是"用到才加载"。
 - **`munmap` 的回收与写回**：`munmap` 负责撤销映射、回收对应的物理内存；如果这段映射是 `MAP_SHARED`，并且内存内容已经被修改过，还需要把这部分内容写回磁盘上的原文件。
-- **`fork`/`exit` 时的映射关系**：子进程 `fork` 出来后应该继承父进程的映射关系；进程 `exit` 的时候，也要对它所有的 `MAP_SHARED` 映射做一遍"相当于调用了 `munmap`"的写回和清理。
+- **`fork`/`exit` 时的映射关系**：子进程 `fork` 出来后应该继承父进程的映射关系；进程 `exit` 的时候，也要清理所有活跃的 VMA——相当于对所有映射做一遍 `munmap`，把 `MAP_SHARED` 映射写回文件，并将 `MAP_SHARED` 和 `MAP_PRIVATE` 的页表映射全部解除、关闭对应的文件引用。
 
 ### 系统调用注册
 
-第一步先把 `mmap` 和 `munmap` 这两个新的系统调用在 xv6 里注册好，步骤和之前 Lab 里面添加系统调用完全一样——还是配置 `kernel/syscall.h`（加系统调用号）、`kernel/syscall.c`（注册到调用表）、`user/user.h` 和 `user/usys.pl`（导出给用户态），最后再把 `mmaptest` 加进 `Makefile` 的 `UPROGS`。这一步先不实现具体逻辑，`sys_mmap`/`sys_munmap` 让直接返回 `-1`，先让 `user/mmaptest.c` 能编译通过跑起来，这个时候运行测试就可以看到它卡在第一个 `mmap` 调用上。
+第一步先把 `mmap` 和 `munmap` 这两个新的系统调用在 xv6 里注册好，步骤和之前 Lab 里面添加系统调用完全一样——还是配置 `kernel/syscall.h`（加系统调用号）、`kernel/syscall.c`（注册到调用表）、`user/user.h` 和 `user/usys.pl`（导出给用户态）；starter `Makefile` 的 `ifeq ($(LAB),mmap)` 中已经预置了 `$U/_mmaptest`，无需修改 `Makefile`。这一步先不实现具体逻辑，`sys_mmap`/`sys_munmap` 让直接返回 `-1`，先让 `user/mmaptest.c` 能编译通过跑起来，这个时候运行测试就可以看到它卡在第一个 `mmap` 调用上。
 
 ### VMA 数据结构
 
@@ -30,7 +30,7 @@
 
 > 每个进程最多同时维护 16 个映射区域——这个数字也是 hint 里建议的大小，对 `mmaptest` 来说足够用。
 
-```h
+```c
 #define MAXPATH      128   // maximum file path name
 #define USERSTACK    1     // user stack pages
 #define NVMA         16
@@ -38,7 +38,7 @@
 
 然后在 `kernel/proc.h` 里定义 `vma` 结构体本身：
 
-```h
+```c
 // vma state
 struct vma {
   int valid; // this vma is be using or not
@@ -51,9 +51,9 @@ struct vma {
 };
 ```
 
-然后给进程加上 `vma` 结构数组，并把 `vma` 挂到 `struct proc` 上
+然后在 `kernel/proc.h` 的 `struct proc` 中加上 `vmas` 数组和 `mmapend` 字段：
 
-```h
+```c
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -85,10 +85,10 @@ struct proc {
 };
 ```
 
-`struct proc` 里新加的 `mmapend` 记录的是可用的分配地址，从这个位置起的内存位置可用。
+`struct proc` 里新加的 `mmapend` 记录的是当前 `mmap` 区域的下边界：`mmap` 区域从 `TRAPFRAME` 开始**向低地址方向（向下）增长**，每次映射都会执行 `p->mmapend -= PGROUNDUP(len)`，把新区间切在 `mmapend` 下方。
 
-> proc.h` 里用到了 `size_t`/`off_t`，但没有包含定义它们的头文件
-> 需要在开头引一下包 - `#include "defs.h"` 
+> `kernel/proc.h` 里用到了 `size_t`/`off_t`，但没有包含定义它们的头文件
+> 需要在开头加上 `#include "defs.h"`
 
 ### `allocproc` / `freeproc` 中的初始化与清理
 
@@ -171,11 +171,11 @@ freeproc(struct proc *p)
 }
 ```
 
-`allocproc` 里新加的两处：一是把 `p->mmapend` 初始化为 `TRAPFRAME`，作为这个进程 `mmap` 区域的起始位置；二是在函数末尾把 `vmas` 数组重置，保证每个新分配的进程里 `vma` 槽位都是干净状态。`freeproc` 则是重置。
+`allocproc` 里新加的两处：一是把 `p->mmapend` 初始化为 `TRAPFRAME`，作为进程 `mmap` 区域向下增长的起始上界；二是在函数末尾把 `vmas` 数组重置，保证每个新分配的进程里 `vma` 槽位都是干净状态。`freeproc` 则是重置。
 
 ### `sys_mmap`
 
-可以开始正式实现函数功能，我将 `sys_mmap`/`sys_munmap` 从 `kernel/sysproc.c` 挪到了 `kernel/sysfile.c`下。原因有二，一这部分和文件更相关的，另外是因为`argfd()` 在 `kernel/sysfile.c` 里被声明成了 `static`，只在这个文件内部可见；而 `sys_mmap` 需要通过用户传入的 `fd` 拿到 `struct file *`（也就是要复用 `argfd`），所以必须和它放在同一个编译单元里（否则链接错误）。
+可以开始正式实现函数功能，我将 `sys_mmap`/`sys_munmap` 从 `kernel/sysproc.c` 挪到了 `kernel/sysfile.c` 下。原因有二，一是这部分和文件更相关，另外是因为 `argfd()` 在 `kernel/sysfile.c` 里被声明成了 `static`，只在这个文件内部可见；而 `sys_mmap` 需要通过用户传入的 `fd` 拿到 `struct file *`（也就是要复用 `argfd`），所以必须和它放在同一个编译单元里（否则链接错误）。
 
 实现如下：(读取用户输入然后在进程里面找合适的槽记进去)
 
@@ -241,9 +241,9 @@ sys_munmap(void)
 
 ### `vmfault`
 
-和之前的 lab 一样，实际的分配其实是发生在发生在第一次访问这段内存、触发 page fault 之后（懒加载）。
+和之前的 lab 一样，实际的分配其实是发生在第一次访问这段内存、触发 page fault 之后（懒加载）。
 
-lab 原来的代码已经有了在 `usertrap` 里识别并处理 `mmap` 导致的 page fault，下面是判断入口：
+原有的 `usertrap`（`kernel/trap.c`）已经会捕获读写缺页异常（`scause` 为 13 或 15）并将其转发给 `vmfault` 处理，下面是判断入口：
 
 ```c
 } else if((r_scause() == 15 || r_scause() == 13) &&
@@ -334,12 +334,12 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
 
 因为测试用例会故意测试超出 `MAXVA` 的非法地址来测试，如果没有这层边界检查，这个地址会被直接传给 `ismapped()` → `walk()`，而 `walk()` 对超出 `MAXVA` 的地址会直接 `panic`。因为这个是从 TRAPFRAME 顶往下切的，所以不能完全等同于原来 "检查 `va >= p->sz`" 的位置（会挡住合法的高地址 `mmap` 访问）。
 
-> 因为 `vmfault` 里用到了 `p->vmas[i].file->ip`，但 `vm.c` 没有 `#include "file.h"`。
+> 因为 `vmfault` 里用到了 `p->vmas[i].file->ip`，但 `kernel/vm.c` 没有 `#include "file.h"`。
 > `PROT_READ`/`PROT_WRITE` undeclared：需要 `#include "fcntl.h"`。
+>
+> 所以需要特别注意 `kernel/vm.c` 这里的头文件包含。
 
-> 所以需要特别注意 vm 这里的引包
-
-我在文件开头添加了这些引用（同样顺序不能乱）：
+我在 `kernel/vm.c` 开头添加了这些头文件包含（同样顺序不能乱；其中 `defs.h` 原文件前面已有，真正新增的依赖是后三行）：
 
 ```c
 #include "defs.h"
@@ -351,7 +351,7 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
 
 ### `sys_munmap`
 
-接下来就可以把 memory unmap 的逻辑加上了：
+接下来回到 `kernel/sysfile.c`，把 memory unmap 的逻辑加上：
 
 ```c
 uint64
@@ -451,7 +451,7 @@ void vmaunmap(struct proc *p, struct vma *vma, uint64 addr, uint64 len);
 > 改成只做前置声明 `struct proc;` / `struct vma;`（因为函数声明只用到指针类型，不需要拿到完整定义）就解决了。
 
 
-修改 `exit`，让进程退出时把 `MAP_SHARED` 的映射写回文件
+修改 `kernel/proc.c` 中的 `kexit`，让进程退出时清理所有活跃的 VMA（把 `MAP_SHARED` 映射写回文件，并对 `MAP_SHARED` 和 `MAP_PRIVATE` 均解除映射、关闭文件引用）：
 
 ```c
 // Exit the current process.  Does not return.
@@ -578,6 +578,9 @@ kfork(void)
 }
 ```
 
+完成后在 xv6 中运行 `mmaptest`，所有单项测试均应通过：
+
+![2026-07-19 20.22.40](./2026-07-19%2020.22.40.png)
 
 ## Lab 9 整体测试
 
@@ -588,4 +591,3 @@ kfork(void)
 ```
 
 ![2026-07-19 20.52.21](./2026-07-19%2020.52.21.png)
----

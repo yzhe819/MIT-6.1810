@@ -14,7 +14,7 @@ xv6's original memory allocator guards a single global free list (`kmem.freelist
 
 The idea is to split the single global list and lock into per-CPU free lists, each with its own lock. Cores operating on their own lists no longer block one another, letting allocation work genuinely spread across CPUs and run in parallel.
 
-To implement this, turn `kmem` from a single global struct into an array of size `NCPU` (the CPU count constant), and initialize each core's lock one by one:
+To implement this in `kernel/kalloc.c`, turn `kmem` from a single global struct into an array of size `NCPU` (the CPU count constant), and initialize each core's lock one by one:
 
 ```c
 struct {
@@ -135,11 +135,13 @@ pop_off();
 
 At any point during allocation, a core holds at most one `kmem` lock (never two at once), so there is no risk of deadlock.
 
-That completes the `memory allocator` part. Following the lab instructions, run `kalloctest` and `usertests sbrkmuch` in xv6; output like the screenshots below confirms everything works:
+That completes the `memory allocator` part. Following the lab instructions, run `kalloctest` and `usertests sbrkmuch` in xv6:
 
 ![2026-07-17 23.44.39](./2026-07-17%2023.44.39.png)
 
 ![2026-07-17 23.44.49](./2026-07-17%2023.44.49.png)
+
+> **Note:** In the current `origin/lock` snapshot, `char lockname[8]` in `kinit()` is stack-allocated, leaving `lock.name` dangling after `kinit()` returns. Because `statslock()` then fails to match the `"kmem"` prefix, no `kmem*` entries appear under `--- lock kmem stats` and `tot= 0` is reported rather than actual `kmem` lock contention. If patching `origin/lock`, move the lock name into persistent/static storage (e.g., a `char name[8]` field in `kmem[i]`) and re-run `kalloctest`.
 
 Finally, run `usertests` to make sure existing functionality wasn't broken:
 
@@ -147,13 +149,13 @@ Finally, run `usertests` to make sure existing functionality wasn't broken:
 
 ## Read-Write Lock (moderate/hard)
 
-Next, implement a read-write spinlock (by updating `initrwlock`, `read_acquire`, `read_release`, `write_acquire`, and `write_release`) with three requirements:
+Next, implement a read-write spinlock. The starter outer wrappers in `kernel/spinlock.c` (`read_acquire`, `read_release`, `write_acquire`, and `write_release`) already handle `push_off()`/`pop_off()`, so we implement `initrwlock` and the four core helper functions (`read_acquire_inner`, `read_release_inner`, `write_acquire_inner`, and `write_release_inner`) with three requirements:
 
 - Multiple readers can hold the lock at the same time.
 - Writers get exclusive access (no other readers or writers can hold the lock while a writer does).
 - No writer starvation: once a writer is waiting, newly arriving readers must wait behind it instead of cutting ahead and starving it indefinitely.
 
-First, add three fields to `struct rwspinlock`: the active reader count, whether a writer currently holds the lock, and the number of waiting writers:
+First, in `kernel/spinlock.h`, add three fields to `struct rwspinlock`: the active reader count, whether a writer currently holds the lock, and the number of waiting writers:
 
 ```c
 struct rwspinlock {
@@ -165,7 +167,7 @@ struct rwspinlock {
 };
 ```
 
-Next, initialize `rwspinlock` by simply setting all three fields to 0:
+Next, in `kernel/spinlock.c`, initialize `rwspinlock` by simply setting all three fields to 0:
 
 ```c
 void
@@ -258,8 +260,8 @@ Once that is in place, run `rwlktest` to verify the `rwspinlock` implementation.
 
 After completing all exercises, run the full Lab 7 grading suite to verify correctness:
 
-```bash
-./grade-lab-locks
+```sh
+./grade-lab-lock
 ```
 
 ![2026-07-18 14.02.04](./2026-07-18%2014.02.04.png)

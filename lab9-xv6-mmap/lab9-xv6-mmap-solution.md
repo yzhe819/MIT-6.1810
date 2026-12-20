@@ -16,11 +16,11 @@ Key details to keep in mind:
 
 - **Lazy allocation:** Calling `mmap` does not allocate physical memory or read the file right away—it only reserves a range in the process's virtual address space. Physical page allocation and file loading happen on demand, triggered by a page fault on the first access.
 - **Unmapping and write-back in `munmap`:** `munmap` tears down the mapping and frees its physical pages. If the mapping is `MAP_SHARED` and its pages have been modified, those changes must also be written back to the underlying file on disk.
-- **Handling mappings across `fork` and `exit`:** A child created by `fork` must inherit its parent's mappings. When a process exits, it must flush and clean up all of its `MAP_SHARED` mappings just as if `munmap` had been called on them.
+- **Handling mappings across `fork` and `exit`:** A child created by `fork` must inherit its parent's mappings. When a process exits, it must tear down all of its active VMAs just as if `munmap` had been called—writing back `MAP_SHARED` mappings to disk, and unmapping pages and closing file references for both `MAP_SHARED` and `MAP_PRIVATE` mappings.
 
 ### System call registration
 
-Start by wiring up the `mmap` and `munmap` system calls in xv6. The plumbing is the same as in earlier labs: add the syscall numbers in `kernel/syscall.h`, register them in the dispatch table in `kernel/syscall.c`, expose them to user space via `user/user.h` and `user/usys.pl`, and add `mmaptest` to `UPROGS` in the `Makefile`. Leave `sys_mmap` and `sys_munmap` as stubs that simply return `-1` for now so `user/mmaptest.c` compiles and runs—at this point, running `mmaptest` will fail right on the first `mmap` call.
+Start by wiring up the `mmap` and `munmap` system calls in xv6. The plumbing is the same as in earlier labs: add the syscall numbers in `kernel/syscall.h`, register them in the dispatch table in `kernel/syscall.c`, and expose them to user space via `user/user.h` and `user/usys.pl` (the starter `Makefile` already includes `$U/_mmaptest` under `ifeq ($(LAB),mmap)`, so no `Makefile` edit is needed). Leave `sys_mmap` and `sys_munmap` as stubs that simply return `-1` for now so `user/mmaptest.c` compiles and runs—at this point, running `mmaptest` will fail right on the first `mmap` call.
 
 ### VMA data structure
 
@@ -51,7 +51,7 @@ struct vma {
 };
 ```
 
-Then add the `vma` array to `struct proc`:
+Then add the `vma` array and `mmapend` to `struct proc` in `kernel/proc.h`:
 
 ```c
 // Per-process state
@@ -85,7 +85,7 @@ struct proc {
 };
 ```
 
-The new `mmapend` field in `struct proc` records the current boundary for `mmap` allocations, marking where free virtual address space for new mappings begins.
+The new `mmapend` field in `struct proc` tracks the current lower boundary of the `mmap` region, which grows **downward from `TRAPFRAME`** toward lower addresses—each new mapping decrements it via `p->mmapend -= PGROUNDUP(len)` and carves space below `mmapend`.
 
 > `kernel/proc.h` uses `size_t` and `off_t` without including the header that defines them.
 > Add `#include "defs.h"` at the top of the file.
@@ -171,7 +171,7 @@ freeproc(struct proc *p)
 }
 ```
 
-Two additions in `allocproc`: initialize `p->mmapend` to `TRAPFRAME` as the starting boundary for the process's `mmap` region, and zero out the `vmas` array at the end so every newly allocated process starts with clean VMA slots. `freeproc` resets both fields on teardown.
+Two additions in `allocproc`: initialize `p->mmapend` to `TRAPFRAME` as the upper starting boundary from which the process's `mmap` region grows downward, and zero out the `vmas` array at the end so every newly allocated process starts with clean VMA slots. `freeproc` resets both fields on teardown.
 
 ### `sys_mmap`
 
@@ -242,7 +242,7 @@ In the final design, `mmap` carves out its own address range completely independ
 
 Just like in earlier labs, actual allocation happens lazily on the first access to a mapped page when a page fault fires.
 
-The existing `usertrap` code already intercepts load and store page faults and dispatches them to `vmfault`:
+The existing `usertrap` code in `kernel/trap.c` already intercepts load and store page faults and dispatches them to `vmfault`:
 
 ```c
 } else if((r_scause() == 15 || r_scause() == 13) &&
@@ -338,7 +338,7 @@ The test suite deliberately faults on invalid addresses beyond `MAXVA`. Without 
 >
 > Pay close attention to the header includes in `kernel/vm.c`.
 
-I added the following headers at the top of `kernel/vm.c` (include order matters here as well):
+I added the following headers at the top of `kernel/vm.c` (include order matters here as well; `defs.h` is already included earlier in the file, so the three new dependencies are `fcntl.h`, `sleeplock.h`, and `file.h`):
 
 ```c
 #include "defs.h"
@@ -349,7 +349,7 @@ I added the following headers at the top of `kernel/vm.c` (include order matters
 
 ### `sys_munmap`
 
-Next, implement the unmapping and write-back logic:
+Next, return to `kernel/sysfile.c` to implement the unmapping and write-back logic:
 
 ```c
 uint64
@@ -448,7 +448,7 @@ void vmaunmap(struct proc *p, struct vma *vma, uint64 addr, uint64 len);
 > Note: do not `#include "proc.h"` directly here, as that creates a circular header dependency.
 > Forward-declaring `struct proc;` and `struct vma;` avoids the cycle since the prototype only takes pointers and does not need the full struct definitions.
 
-Next, update `exit` (`kexit`) so that when a process exits, it writes its `MAP_SHARED` mappings back to disk and tears down all active VMAs:
+Next, update `exit` (`kexit` in `kernel/proc.c`) so that when a process exits, it tears down all active VMAs—writing back `MAP_SHARED` mappings to disk, and unmapping pages and closing file references for both `MAP_SHARED` and `MAP_PRIVATE`:
 
 ```c
 // Exit the current process.  Does not return.
@@ -573,6 +573,10 @@ kfork(void)
   return pid;
 }
 ```
+
+Once all parts are in place, run `mmaptest` inside xv6 to verify that every test case passes:
+
+![2026-07-19 20.22.40](./2026-07-19%2020.22.40.png)
 
 ## Lab 9 Full Test
 

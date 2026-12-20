@@ -67,7 +67,6 @@ e1000_transmit(char *buf, int len)
   }
 
   if(tx_bufs[tail] != 0){
-    // release the old transmit data (from last round)
     kfree(tx_bufs[tail]);
   }
 
@@ -87,9 +86,7 @@ e1000_transmit(char *buf, int len)
 
 That completes `e1000_transmit()`. Following the lab instructions, open two terminals: run `python3 nettest.py txone` in one, and boot xv6 with `make qemu` in the other and run `nettest txone` to send a packet.
 
-Then run `tcpdump -XXnr packets.pcap` in another terminal. Output like the following confirms the transmission succeeded:
-
-![2026-07-12 16.42.41](./2026-07-12%2016.42.41.png)
+On success, the host terminal prints `txone: OK`, and running `tcpdump -XXnr packets.pcap` shows the 5-byte UDP packet sent to `10.0.2.2` (`10.0.2.15.2003 > 10.0.2.2.<port>: UDP, length 5`, payload `txone`). *(Note: an `rxone` capture screenshot was previously duplicated here by mistake and has been removed; the `txone` screenshot is to be re-captured.)*
 
 ### Implementing `e1000_recv()`
 
@@ -166,9 +163,11 @@ Three main functions are involved: `ip_rx()`, `sys_recv()`, and `sys_bind()`:
 
 ### Data Structures
 
-As usual, start with the simplest piece: initialization. We maintain an array tracking which ports are bound and whether each slot is in use, along with a `queue` to hold incoming packets and a count of queued packets:
+As usual, start with the simplest piece: initialization. In `kernel/net.h`, define `UDP_MAXPAYLOAD`, `struct udp_pkt`, and `struct binding` to track bound ports and each port's receive ring queue:
 
 ```c
+#define UDP_MAXPAYLOAD 2048
+
 struct udp_pkt {
   uint32 sip;
   uint16 sport; // source port
@@ -192,11 +191,11 @@ struct binding {
 };
 ```
 
-We also define a `udp_pkt` struct adapted from the existing `udp` struct with two extra fields: `sip` (source IP address) and `payload` (the UDP payload itself, excluding the Ethernet, IP, and UDP headers). Since the payload size has a fixed system upper bound, we store it directly in a fixed-size array; later we allocate a fresh buffer with `kalloc`, copy the data over, and free the original buffer.
+Here `struct udp_pkt` is adapted from `struct udp` with two extra fields: `sip` (source IP address) and a fixed-size `payload[UDP_MAXPAYLOAD]` array for the UDP payload (excluding Ethernet, IP, and UDP headers; note that `ip_rx()` stores the payload-only length in `ulen`).
 
 ### `sys_bind`
 
-Add the `bindings` array directly in `net.c` and implement `sys_bind` to bind ports:
+Declare the global static-storage array `bindings[MAX_PORTS]` directly in `kernel/net.c` (embedding each port's ring buffer inside the array) and implement `sys_bind` to bind ports:
 
 ```c
 // the port list for binding
@@ -241,7 +240,7 @@ sys_bind(void)
 
 ### `ip_rx`
 
-The overall logic: parse the packet into its header structs and check whether it is a UDP packet (we only handle UDP). Then scan `bindings` for a matching bound port, find the next available slot in that port's ring queue, fill in the packet fields, and copy the payload with `memmove`. Once `head` and `count` are updated in the binding entry, call `wakeup` to wake any waiting process so user-side `sys_recv` can proceed. (What `wakeup` targets is explained in `sys_recv` below.)
+The overall logic in `kernel/net.c`: parse the packet into its header structs and check whether it is a UDP packet (we only handle UDP). Then scan `bindings` for a matching bound port, find the next available slot in that port's embedded ring queue, fill in the packet fields, and copy the payload directly into the ring slot with `memmove()`. Once `head` and `count` are updated in the binding entry, call `wakeup` to wake any waiting process so user-side `sys_recv` can proceed. (What `wakeup` targets is explained in `sys_recv` below.) Finally, `ip_rx()` frees the received DMA buffer with `kfree(buf)` (while `net_rx()` frees non-ARP/IP buffers)—with no extra `kalloc()` inside `ip_rx()`.
 
 ```c
 void
@@ -300,10 +299,10 @@ ip_rx(char *buf, int len)
 
 ### `sys_recv`
 
-`sys_recv` copies the source IP, source port (`sport`), and payload (up to `maxlen` bytes) to user space and returns the number of bytes copied, or blocks if no packet is available yet. Its signature is:
+`sys_recv` (in `kernel/net.c`) copies the source IP, source port (`sport`), and payload (up to `maxlen` bytes) to user space and returns the number of bytes copied, or blocks if no packet is available yet. Its user-space declaration in `user/user.h` (parameters: `dport, src, sport, buf, maxlen`) is:
 
 ```c
-recv(short dport, int *src, short *sport, char *buf, int maxlen)
+int recv(uint16, uint32*, uint16*, char *, uint32);
 ```
 
 As the lab instructions specify:

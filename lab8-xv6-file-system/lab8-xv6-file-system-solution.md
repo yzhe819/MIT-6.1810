@@ -31,6 +31,26 @@ struct dinode {
 };
 ```
 
+Don't forget to update the in-memory `struct inode` in `kernel/file.h` to match, or accessing `ip->addrs[NDIRECT + 1]` will overflow `addrs[]`:
+
+```c
+// in-memory copy of an inode
+struct inode {
+  uint dev;           // Device number
+  uint inum;          // Inode number
+  int ref;            // Reference count
+  struct sleeplock lock; // protects everything below here
+  int valid;          // inode has been read from disk?
+
+  short type;         // copy of disk inode
+  short major;
+  short minor;
+  short nlink;
+  uint size;
+  uint addrs[NDIRECT+2];
+};
+```
+
 Next is `bmap()` in `kernel/fs.c`, which maps a file's logical block number to its disk block number—the core function to update in this exercise:
 
 ```c
@@ -120,7 +140,7 @@ bmap(struct inode *ip, uint bn)
 }
 ```
 
-This follows the same pattern as the existing direct and singly-indirect branches: first determine which range the logical block number falls into. If it lies beyond the direct and singly-indirect blocks (past `11 + 256`), it maps through the new doubly-indirect block. Integer division (`bn / NINDIRECT`) selects the singly-indirect block, and the remainder (`bn % NINDIRECT`) gives the entry index within that block. Walking two levels of indirection requires two `bread()` calls, with error handling and `brelse()` cleanup matching the existing direct and singly-indirect paths.
+This follows the same pattern as the existing direct and singly-indirect branches: first determine which range the logical block number falls into. If it lies beyond the direct and singly-indirect blocks (past `11 + 256`), it maps through the new doubly-indirect block. By that point, `bn` has already had `NDIRECT` and `NINDIRECT` subtracted (giving the relative offset within the doubly-indirect region), so integer division (`bn / NINDIRECT`) selects the singly-indirect block and the remainder (`bn % NINDIRECT`) gives the entry index within that block. Walking two levels of indirection requires two `bread()` calls, with error handling and `brelse()` cleanup matching the existing direct and singly-indirect paths.
 
 Don't forget `itrunc()`. While `bmap()` handles block allocation, `itrunc()` handles freeing blocks when a file is deleted or truncated. The lab hints specifically call this out: **`itrunc()` must free all blocks, including the doubly-indirect block**, or `usertests` will leak disk blocks (allocating them without ever reclaiming them until the file system fills up). Alongside the existing direct and singly-indirect cleanup, add a third pass to free every singly-indirect block referenced by the doubly-indirect block along with all of its data blocks:
 
@@ -232,7 +252,7 @@ extern uint64 sys_symlink(void);
 };
 ```
 
-Then expose the system call to user space in `user/user.h` and `user/usys.pl`:
+Then expose the system call to user space. In `user/user.h`:
 
 ```c
 int getpid(void);
@@ -420,13 +440,14 @@ Nearly done—we just need to define the `O_NOFOLLOW` flag in `kernel/fcntl.h`:
 #define O_NOFOLLOW 0x800
 ```
 
-The last step is adding the test programs to `Makefile`, after which we can compile and run the tests:
+The last step is adding the test programs to `Makefile`, after which we can compile and run the tests (I also added a small CLI helper `user/symlink.c` on the `fs` branch for manually creating symlinks from the xv6 shell):
 
 ```makefile
 ifeq ($(LAB),fs)
 UPROGS += \
 	$U/_bigfile\
-	$U/_symlinktest
+	$U/_symlinktest\
+	$U/_symlink
 endif
 ```
 

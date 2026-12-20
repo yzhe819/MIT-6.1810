@@ -6,15 +6,15 @@
 
 **实验难度：** `large files` (hard) · `symbolic links` (moderate)
 
-## large files (moderate)
+## large files (hard)
 
 这一部分要求给 xv6 添加大文件支持。现在的结构是：一个 inode 有 12 个 direct block number，加上 1 个 singly-indirect block number。一个 singly-indirect block 能再指向 256 个 block number，所以现在总共支持 12+256=268 个 block。
 
 题目要求把原来的 12 个 direct block 改成 11 个，腾出来的那一个改成 doubly-indirect block：它指向 256 个 singly-indirect block，每个 singly-indirect block 再指向 256 个 block（两层间接）。这样算下来，整体最大支持大小变成 11 + 256 + 256*256 = 65803 个 block。
 
-下面来看具体实现。根据实验提示，首先要修改的是 `kernel/fs.h` 里定义 inode 块数量的部分。为了方便后面使用，这里顺手加了一个宏直接算出最大支持大小；同时也别忘了同步修改 `dinode` 结构体，因为它的 `addrs[]` 数组大小依赖 `NDIRECT`。
+下面来看具体实现。根据实验提示，首先要修改的是 `kernel/fs.h` 里定义 inode 块数量的部分。为了方便后面使用，这里顺手新增了 `NDOUBLYINDIRECT` 宏并更新 `MAXFILE` 直接算出新的最大支持大小；同时也别忘了同步修改 `dinode` 结构体，因为它的 `addrs[]` 数组大小依赖 `NDIRECT`：
 
-```h
+```c
 #define NDIRECT 11
 #define NINDIRECT (BSIZE / sizeof(uint)) // 1024/4 = 256
 #define NDOUBLYINDIRECT (NINDIRECT * NINDIRECT) // 256*256 = 65536
@@ -28,6 +28,26 @@ struct dinode {
   short nlink;          // Number of links to inode in file system
   uint size;            // Size of file (bytes)
   uint addrs[NDIRECT+2];   // Data block addresses
+};
+```
+
+同时别忘了同步修改 `kernel/file.h` 中内存版 `struct inode` 的 `addrs` 数组大小，否则后续访问 `ip->addrs[NDIRECT + 1]` 会直接数组越界：
+
+```c
+// in-memory copy of an inode
+struct inode {
+  uint dev;           // Device number
+  uint inum;          // Inode number
+  int ref;            // Reference count
+  struct sleeplock lock; // protects everything below here
+  int valid;          // inode has been read from disk?
+
+  short type;         // copy of disk inode
+  short major;
+  short minor;
+  short nlink;
+  uint size;
+  uint addrs[NDIRECT+2];
 };
 ```
 
@@ -120,9 +140,9 @@ bmap(struct inode *ip, uint bn)
 }
 ```
 
-整体思路和原来的直接块、一级间接块判断逻辑是一致的：先判断这个逻辑块号落在哪个区间。如果超出了直接块和一级间接块的范围（即 11 + 256 之外），那就说明它落在新加的二级间接块里。这时用整除得到它属于哪一个一级间接块，再用取余得到它在这个一级间接块里的具体位置。因为要经过两层间接块，所以这里需要 `bread()` 两次，对应的失败处理和 `brelse()` 释放逻辑和原来直接块/一级间接块的写法保持一致。
+整体思路和原来的直接块、一级间接块判断逻辑是一致的：先判断这个逻辑块号落在哪个区间。如果超出了直接块和一级间接块的范围（即 11 + 256 之外），那就说明它落在新加的二级间接块里。此时 `bn` 已经依次减去了 `NDIRECT` 和 `NINDIRECT`（变成了二级间接区内的相对偏移），直接用整除（`bn / NINDIRECT`）得到它属于哪一个一级间接块，再用取余（`bn % NINDIRECT`）得到它在这个一级间接块里的具体位置。因为要经过两层间接块，所以这里需要 `bread()` 两次，对应的失败处理和 `brelse()` 释放逻辑和原来直接块/一级间接块的写法保持一致。
 
-别忘了 itrunc, `bmap` 只负责"分配"，文件被删除或截断时，负责"释放"的是 `itrunc`。lab 提示里特别强调了这一点：**itrunc 必须能释放包括 doubly-indirect block 在内的所有 block**，否则跑 `usertests` 时会出现磁盘块泄漏（分配得出去，却永远还不回来，最后把整个文件系统写满）。在原来两层（direct + 一层 indirect）的基础上，需要再加一段，把 doubly-indirect block 指向的每一个 singly-indirect block，连同它们各自指向的数据块，都释放掉：
+别忘了 `itrunc`：`bmap` 只负责"分配"，文件被删除或截断时，负责"释放"的是 `itrunc`。lab 提示里特别强调了这一点：**itrunc 必须能释放包括 doubly-indirect block 在内的所有 block**，否则跑 `usertests` 时会出现磁盘块泄漏（分配得出去，却永远还不回来，最后把整个文件系统写满）。在原来两层（direct + 一层 indirect）的基础上，需要再加一段，把 doubly-indirect block 指向的每一个 singly-indirect block，连同它们各自指向的数据块，都释放掉：
 
 ```c
 // Truncate inode (discard contents).
@@ -187,7 +207,7 @@ itrunc(struct inode *ip)
 
 ![2026-07-18 17.36.08](./2026-07-18%2017.36.08.png)
 
-## Symbolic links
+## Symbolic links (moderate)
 
 实验第二部分要求给 xv6 添加符号链接（symbolic link）这种新的文件类型。符号链接本身不存实际数据，它指向另一个目标文件；当用户打开符号链接时，内核会去查找这个目标路径，再真正打开目标文件。符号链接允许在目标文件还不存在时就被创建——只是等到真正打开它的时候，如果目标依然不存在，内核会返回错误。
 
@@ -201,7 +221,7 @@ itrunc(struct inode *ip)
 #define T_SYMLINK 4   // Symbolic links
 ```
 
-然后去 `kernel/syscall.h` 和 `kernel/syscall.c` 定义这个函数，把对应的 system call 安排好，跟之前添加 system call （lab2) 的流程完全一样。
+然后去 `kernel/syscall.h` 和 `kernel/syscall.c` 定义这个函数，把对应的 system call 安排好，跟之前添加 system call（Lab 2）的流程完全一样。
 
 在 `kernel/syscall.h` 里：
 
@@ -233,7 +253,7 @@ extern uint64 sys_symlink(void);
 };
 ```
 
-最后导出给 user mode 使用，配置一下 `user/user.h` 和 `user/usys.pl`：
+最后导出给 user mode 使用，先在 `user/user.h` 里加上声明：
 
 ```c
 int getpid(void);
@@ -243,7 +263,8 @@ int uptime(void);
 int symlink(char *target, char *path);
 ```
 
-还有user/usys.pl
+还有 `user/usys.pl`：
+
 ```pl
 entry("dup");
 entry("getpid");
@@ -412,7 +433,7 @@ sys_open(void)
 
 到这里已经接近完成了，只差最后一步——把题目里面提到的 `O_NOFOLLOW` 这个 flag 定义出来。去 `kernel/fcntl.h` 里加上：
 
-```h
+```c
 #define O_RDONLY  0x000
 #define O_WRONLY  0x001
 #define O_RDWR    0x002
@@ -421,13 +442,14 @@ sys_open(void)
 #define O_NOFOLLOW 0x800
 ```
 
-最后一步是在 Makefile 里把测试程序加进去，然后就可以编译运行测试了：
+最后一步是在 `Makefile` 里把测试程序加进去，然后就可以编译运行测试了（`fs` 分支还顺手新增了一个命令行小工具 `user/symlink.c`，方便在 xv6 shell 里手动创建符号链接）：
 
-```c
+```makefile
 ifeq ($(LAB),fs)
 UPROGS += \
 	$U/_bigfile\
-	$U/_symlinktest
+	$U/_symlinktest\
+	$U/_symlink
 endif
 ```
 
