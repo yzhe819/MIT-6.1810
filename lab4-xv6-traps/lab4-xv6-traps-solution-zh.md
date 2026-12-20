@@ -95,7 +95,7 @@ fprintf(int fd, const char *fmt, ...)
  718:	e822                	sd	s0,16(sp)
 ```
 
-通过全局搜索可以定位到，`printf` 函数地址为 `0x714`。
+注意，在反汇编中直接搜索 `printf` 时首先命中位于 `0x714` 的 `fprintf`（如上所示）；`printf` 本身的地址是 `0x73e`，这可以从下方第 4 题的 `jal 73e <printf>` 指令直接看出。
 
 **4. `main` 函数中 `printf` 函数调用 `jal` 之后，寄存器 `ra` 的值是多少？**
 
@@ -139,11 +139,11 @@ $ call
 HE110 World$ 
 ```
 
-57616 换算为十六进制为 `0xe110`，因此 `%x` 会输出 `e110`。
+57616 换算为十六进制为 `0xE110`；由于 xv6 的 `user/printf.c` 输出大写十六进制，因此 `%x` 会输出 `E110`。
 
 变量 `i` 的值为 `0x00646c72`。由于 RISC-V 采用小端（little-endian）存储方式，内存中（从低地址到高地址）的字节顺序依次为 `0x72`、`0x6c`、`0x64`、`0x00`，对应的 ASCII 字符分别为 `r`、`l`、`d` 以及字符串结束符 `\0`。因此 `%s` 打印 `&i` 得到的结果是 `rld`。
 
-两部分拼接后即为 `Hello World`。
+两部分拼接后即为 `HE110 World`。
 
 在大端机器上，最高有效字节存放在最低地址（与小端顺序相反），只需将字节顺序反转即可，即 `i = 0x726c6400`。
 
@@ -166,7 +166,7 @@ void            backtrace(void);
 
 随后将实验提示中给出的代码复制到 `kernel/riscv.h`，放置在文件开头：
 
-```h
+```c
 #ifndef __ASSEMBLER__
 
 static inline uint64
@@ -182,9 +182,9 @@ r_fp()
 
 > To help with backtraces, the compiler generates machine code that maintains a stack frame on the stack corresponding to each function in the current call chain. Each stack frame consists of the return address and a "frame pointer" to the caller's stack frame.
 
-随后开始实现核心的 `backtrace` 函数：通过 `r_fp()` 获取当前帧指针。根据提示可知，每个栈帧由两部分构成——返回地址，以及指向调用者栈帧的帧指针。
+随后在 `kernel/printf.c` 中开始实现核心的 `backtrace` 函数：通过 `r_fp()` 获取当前帧指针。根据提示可知，每个栈帧由两部分构成——返回地址，以及指向调用者栈帧的帧指针。
 
-> Register s0 contains a pointer to the current stack frame (it actually points to the the address of the saved return address on the stack plus 8).
+> Register s0 contains a pointer to the current stack frame (it actually points to the address of the saved return address on the stack plus 8).
 
 根据上述说明可知，当前帧指针减去 8 即为返回地址所在位置，减去 16 则到达上一个完整的栈帧。利用 `PGROUNDUP` 计算出栈顶地址，随后沿栈帧链依次向上查找，直到到达栈顶或链条终止为止。
 
@@ -211,7 +211,7 @@ backtrace(void)
 }
 ```
 
-最后需要在 `panic` 和 `sys_pause` 函数中加入 `backtrace` 调用：
+最后需要在 `kernel/printf.c` 的 `panic` 和 `kernel/sysproc.c` 的 `sys_pause` 函数中加入 `backtrace` 调用：
 
 ```c
 void
@@ -245,7 +245,7 @@ sys_pause(void)
 
 在 Makefile 中更新配置，将 `alarmtest` 加入编译列表，使 `alarmtest.c` 被编译为 xv6 用户程序：
 
-```
+```makefile
 UPROGS += \
 	$U/_call\
 	$U/_bttest\
@@ -255,14 +255,14 @@ endif
 
 随后在 `user/user.h` 中添加相应的函数声明：
 
-```h
+```c
 // umalloc.c
 void* malloc(uint);
 void free(void*);
 
 // alarm
 int sigalarm(int ticks, void (*handler)());
-int sigreturn(void); No newline at end of file
+int sigreturn(void);
 ```
 
 再在 `user/usys.pl` 文件末尾添加系统调用入口：
@@ -274,13 +274,13 @@ entry("sigreturn");
 
 接下来进入系统调用部分，修改 `kernel/syscall.h` 与 `kernel/syscall.c`，完成两个函数的初始化，使其能够被正确调用。
 
-此处将 22 和 23 分配给这两个系统调用作为调用号：
+在 `kernel/syscall.h` 中将 22 和 23 分配给这两个系统调用作为调用号：
 
-```h
+```c
 #define SYS_mkdir      20
 #define SYS_close      21
 #define SYS_sigalarm   22
-#define SYS_sigreturn  23 
+#define SYS_sigreturn  23
 ```
 
 在 `kernel/syscall.c` 中导出这两个函数，并建立系统调用号表：
@@ -319,7 +319,7 @@ sys_sigreturn(void)
 
 > Every tick, the hardware clock forces an interrupt, which is handled in usertrap() in kernel/trap.c.
 
-当 tick 数达到设定值后，会触发一次中断，系统进入内核态，并在 `usertrap` 中完成相应处理。处理完成后，`trapframe` 中保存的寄存器值会被恢复到 CPU 寄存器中，其中关键的一步是将 `epc` 的值恢复到真正的 PC 寄存器，随后执行 `sret` 指令——CPU 会跳转到 PC 所指向的地址继续执行，如同中断从未发生过一样。
+每次时钟中断都会使系统进入内核态，并在 `usertrap` 中完成相应处理。处理完成后，`trapframe` 中保存的寄存器值会被恢复到 CPU 寄存器中，其中关键的一步是将 `epc` 的值恢复到真正的 PC 寄存器，随后执行 `sret` 指令——CPU 会跳转到 PC 所指向的地址继续执行，如同中断从未发生过一样。
 
 可以在此处进行修改：每次系统时钟更新时，将 `ticks` 加一，并判断是否已到达设定时间。若已到达，则重置 `ticks` 计数，保存当前状态的副本，并篡改 `epc`，将其改写为 handler 函数的地址。这样系统恢复执行时会自动跳转到 handler 执行；待 handler 执行完毕并调用 `sigreturn` 后，再将此前保存的状态恢复，跳转回原函数继续运行。
 
@@ -327,7 +327,7 @@ sys_sigreturn(void)
 
 当 handler 正在运行期间，不应再次调用它，因此需要额外增加一个状态字段来记录 handler 的运行状态。
 
-思路理清后，开始对 `proc` 的数据结构进行改造：
+思路理清后，开始对 `kernel/proc.h` 中的 `proc` 数据结构进行改造：
 
 ```c
 struct proc {
@@ -364,7 +364,7 @@ struct proc {
 
 新增字段 `save`，用于保存完整的 `trapframe` 副本；`ticks` 用于记录已经经过的 tick 数；`interval` 为用户设定的定时周期；`handler` 为处理函数的地址指针；`alarm_state` 用于记录 handler 的运行状态。
 
-结构体修改完成后，需要相应更新 `proc` 的初始化与释放逻辑：新增字段统一初始化为 0，`save` 的内存分配方式与 `trapframe` 相同。
+结构体修改完成后，需要相应更新 `kernel/proc.c` 中 `proc` 的初始化与释放逻辑：新增字段统一初始化为 0，`save` 的内存分配方式与 `trapframe` 相同。
 
 ```c
 static struct proc*
@@ -453,7 +453,7 @@ freeproc(struct proc *p)
 }
 ```
 
-接下来实现 `sys_sigalarm` 的逻辑，将用户传入的 tick 数和 handler 地址分别写入进程结构体中的 `interval` 和 `handler` 字段。要注意的是，应使用 `argint` 和 `argaddr` 这两个函数从系统调用中获取用户传入的参数：
+接下来在 `kernel/sysproc.c` 中实现 `sys_sigalarm` 的逻辑，将用户传入的 tick 数和 handler 地址分别写入进程结构体中的 `interval` 和 `handler` 字段。要注意的是，应使用 `argint` 和 `argaddr` 这两个函数从系统调用中获取用户传入的参数：
 
 ```c
 uint64
@@ -474,7 +474,7 @@ sys_sigalarm(void)
 }
 ```
 
-随后更新 `usertrap` 函数：
+随后更新 `kernel/trap.c` 中的 `usertrap` 函数：
 
 ```c
 uint64

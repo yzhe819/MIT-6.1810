@@ -211,7 +211,7 @@ backtrace(void)
 }
 ```
 
-Finally, call `backtrace()` from both `panic()` and `sys_pause()`:
+Finally, call `backtrace()` from both `panic()` (in `kernel/printf.c`) and `sys_pause()` (in `kernel/sysproc.c`):
 
 ```c
 void
@@ -280,7 +280,7 @@ Assign system call numbers `22` and `23` in `kernel/syscall.h`:
 #define SYS_mkdir      20
 #define SYS_close      21
 #define SYS_sigalarm   22
-#define SYS_sigreturn  23 
+#define SYS_sigreturn  23
 ```
 
 Declare both handlers and add them to the system call dispatch table in `kernel/syscall.c`:

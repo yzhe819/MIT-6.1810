@@ -73,13 +73,13 @@ main(int argc, char *argv[])
 
 ```
 
-最后将 `_sleep` 添加至 `Makefile` 的 `UPROGS` 列表，重新编译即可运行。
+最后将 `$U/_sleep\` 添加至 `Makefile` 的 `UPROGS` 列表，重新编译即可运行。
 
 
 
 ## sixfive (moderate)
 
-本题要求逐字符扫描输入文件，提取有效整数，仅打印能被 **5 或 6** 整除的数。遇到分隔符时数字结束；若在读取过程中遇到非分隔符、非数字字符（如 `xv6` 中的 `x`），则丢弃已累积的部分数字。
+本题要求逐字符扫描输入文件，提取有效整数，仅打印能被 **5 或 6** 整除的数。遇到分隔符（或文件末尾）时结算当前数字；若在读取数字过程中（`in_num == 1`）遇到非分隔符、非数字字符（如 `6x` 中的 `x` 或 `12a` 中的 `a`），则丢弃已累积的部分数字并重置状态。
 
 **参考 `cat` 的文件读取结构**
 
@@ -139,7 +139,7 @@ main(int argc, char *argv[])
 - `in_num`：标记当前是否处于数字读取状态。
 - `num`：累积当前读取到的数字值（通过 `num = num * 10 + (c - '0')` 逐位构建）。
 
-分隔符的判断使用 `strchr` 函数。
+分隔符的判断使用 `strchr` 函数。新建 `user/sixfive.c`，实现如下：
 
 ```c
 #include "kernel/fcntl.h"
@@ -219,7 +219,7 @@ main(int argc, char *argv[]) {
 
 ```
 
-同样将 `_sixfive` 添加至 `Makefile` 的 `UPROGS`，编译后执行测试即可验证正确性。
+同样将 `$U/_sixfive\` 添加至 `Makefile` 的 `UPROGS`，编译后执行测试即可验证正确性。
 
 
 
@@ -374,9 +374,11 @@ main(int argc, char *argv[])
 
 `find` 需要遍历整棵文件树，采用递归深度优先搜索（DFS）实现。为避免无限递归，对 `.` 和 `..` 两个特殊目录项进行剪枝，不再向上或原地递归。
 
-文件名匹配通过 `basename` 提取路径末段后与目标名称进行字符串比较（`strcmp`），不依赖完整路径。
+文件名匹配通过 `fmtname` 提取路径末段后与目标名称进行字符串比较（`strcmp`），不依赖完整路径。
 
 `-exec` 功能单独抽象为 `invoke` 函数，通过 `fork` + `exec` + `wait` 的标准 Unix 进程控制模式执行子命令。
+
+新建 `user/find.c`，实现如下：
 
 ```c
 #include "kernel/types.h"
@@ -468,6 +470,8 @@ main(int argc, char *argv[])
   exit(0);
 }
 ```
+
+最后将 `$U/_find\` 添加至 `Makefile` 的 `UPROGS` 列表，重新编译即可运行。
 
 
 

@@ -46,7 +46,7 @@ main(int argc, char *argv[])
 **Implementation**
 
 1. Argument validation: exit with an error message if the argument count is not exactly 2.
-2. System call: `user/user.h` exposes `int pause(int)`, which is used to implement the sleep behaviour.
+2. System call: `user/user.h` exposes `int pause(int)`, which is used to implement the sleep behavior.
 3. Type conversion: command-line arguments arrive as strings, so `atoi` from `user/ulib.c` is needed to convert the tick count to an integer.
 
 Create `user/sleep.c` as follows:
@@ -73,13 +73,13 @@ main(int argc, char *argv[])
 
 ```
 
-Finally, add `_sleep` to the `UPROGS` list in `Makefile` and recompile.
+Finally, add `$U/_sleep\` to the `UPROGS` list in `Makefile` and recompile.
 
 
 
 ## sixfive (moderate)
 
-This exercise requires scanning input files character by character, extracting valid integers, and printing only those divisible by **5 or 6**. A number ends when a separator is encountered; if a non-digit, non-separator character is seen while a number is being read (e.g. the `x` in `xv6`), the partially accumulated value is discarded.
+This exercise requires scanning input files character by character, extracting valid integers, and printing only those divisible by **5 or 6**. A number ends when a separator (or EOF) is encountered; if a non-digit, non-separator character interrupts a number already in progress (`in_num == 1`, e.g. the `x` in `6x` or `a` in `12a`), the partially accumulated value is discarded and the state is reset.
 
 **Referencing `cat`'s File Reading Structure**
 
@@ -139,7 +139,7 @@ Two state variables are introduced:
 - `in_num`: tracks whether a number is currently being read.
 - `num`: accumulates the current numeric value digit by digit via `num = num * 10 + (c - '0')`.
 
-Separator detection uses the `strchr` function.
+Separator detection uses the `strchr` function. Create `user/sixfive.c` as follows:
 
 ```c
 #include "kernel/fcntl.h"
@@ -219,7 +219,7 @@ main(int argc, char *argv[]) {
 
 ```
 
-Add `_sixfive` to `UPROGS` in `Makefile` and run the tests after recompiling to verify correctness.
+Add `$U/_sixfive\` to `UPROGS` in `Makefile` and run the tests after recompiling to verify correctness.
 
 
 
@@ -374,9 +374,11 @@ main(int argc, char *argv[])
 
 `find` traverses the entire file tree using recursive depth-first search (DFS). To prevent infinite recursion, the special directory entries `.` and `..` are pruned and never recursed into.
 
-Filename matching is performed by extracting the trailing component with `basename` and comparing it to the target using `strcmp`, independent of the full path.
+Filename matching is performed by extracting the trailing component with `fmtname` and comparing it to the target using `strcmp`, independent of the full path.
 
 The `-exec` feature is abstracted into a dedicated `invoke` function, which executes the specified subcommand using the standard Unix `fork` + `exec` + `wait` pattern.
+
+Create `user/find.c` as follows:
 
 ```c
 #include "kernel/types.h"
@@ -468,6 +470,8 @@ main(int argc, char *argv[])
   exit(0);
 }
 ```
+
+Finally, add `$U/_find\` to the `UPROGS` list in `Makefile` and recompile.
 
 
 

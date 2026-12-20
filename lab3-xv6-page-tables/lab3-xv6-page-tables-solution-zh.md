@@ -55,7 +55,7 @@ va 0x0 pte 0x21FC885B pa 0x87F22000 perm 0x5B
 
 `pte`（page table entry）是页表中的一条记录，负责将虚拟地址翻译为物理地址，并记录该页面的访问权限。以 `pte = 0x21FC885B` 为例，展开如下：
 
-```
+```text
 十六进制:  2    1    F    C    8    8    5    B
 二进制:  0010 0001 1111 1100 1000 1000 0101 1011
 ```
@@ -66,25 +66,38 @@ va 0x0 pte 0x21FC885B pa 0x87F22000 perm 0x5B
 
 若已知某个特定的 `va`，可通过以下公式计算出对应的 `pa`（先算出页面起始物理地址，再加上页内偏移量）：
 
-```
+```text
 PA = (PTE >> 10 << 12) | (VA & 0xFFF)
 ```
 
-xv6 里面有对应的宏用了上面的公式
+xv6 在 `kernel/riscv.h` 中提供了对应的宏来实现上面的公式：
 
-```h
+```c
 #define PTE2PA(pte) (((pte) >> 10) << 12)
 ```
 
 对照第一条和第二条记录可以发现，`va` 仅相差 `0x1000`，但 `pa` 却从 `0x87F22000` 跳变为 `0x87F1F000`，这正对应题目所说明的现象：xv6 不会将用户虚拟页连续地映射到物理内存，因此对应的 `pa` 并不连续。
 
-> 此处应补充权限位（perm）各标志位的具体含义说明，从低到高位分别是 `PTE_V`、`PTE_R`、`PTE_W`、`PTE_X`、`PTE_U`、`PTE_G`、`PTE_A`、`PTE_D`
+> 最低 10 位标志从低到高依次为 `PTE_V`（Valid）、`PTE_R`（Read）、`PTE_W`（Write）、`PTE_X`（Execute）、`PTE_U`（User）、`PTE_G`（Global）、`PTE_A`（Accessed）、`PTE_D`（Dirty），以及高 2 位软件保留位 `RSW`，如下图所示：
 
-![perm](2026-07-08%2022.28.10.png)
+![perm](./2026-07-08%2022.28.10.png)
+
+结合上述权限位定义，`print_pgtbl` 打印出的各页含义与权限如下：
+
+| 虚拟地址 (`va`) | 逻辑内容 | 权限位 (`perm`) |
+| :--- | :--- | :--- |
+| `0x0`, `0x1000` | 用户代码段（text） | `0x5B`（`V\|R\|X\|U\|A`，用户可读可执行） |
+| `0x2000` | 用户数据段（data/bss） | `0x17`（`V\|R\|W\|U`，用户可读可写） |
+| `0x3000` | 用户栈保护页（guard page） | `0x7`（`V\|R\|W`，**无 `PTE_U`**，栈溢出时触发缺页） |
+| `0x4000` | 用户栈（stack） | `0xD7`（`V\|R\|W\|U\|A\|D`，用户可读可写） |
+| `0x3FFFFFD000` | `USYSCALL`（尚未映射） | `0x0`（紧接着 `ugetpid_test` 因此在 `stval=0x3fffffd000` 触发 `scause 0xd` 缺页） |
+| `0x3FFFFFE000` | `TRAPFRAME` | `0xC7`（`V\|R\|W\|A\|D`，无 `PTE_U`，仅内核读写） |
+| `0x3FFFFFF000` | `TRAMPOLINE` | `0x4B`（`V\|R\|X\|A`，无 `PTE_U`，仅内核可读可执行） |
+| `0x5000`–`0x9000`、`0x3FFFFF6000`–`0x3FFFFFC000` | 未映射空闲区 | `0x0` |
 
 ## Speed up system calls (easy)
 
-首先需要建立一个能够让用户态与内核态之间共享读取数据的区域，从而加速系统调用操作，避免频繁在用户态与内核态之间切换。根据题目提示，首先查看 `USYSCALL` 的数据结构，其定义位于 `memlayout.h` 中：
+首先需要建立一个能够让用户态与内核态之间共享读取数据的区域，从而加速系统调用操作，避免频繁在用户态与内核态之间切换。根据题目提示，首先查看 `USYSCALL` 的数据结构，其定义位于 `kernel/memlayout.h` 中：
 
 ```c
 #define TRAPFRAME (TRAMPOLINE - PGSIZE)
@@ -99,7 +112,7 @@ struct usyscall {
 
 该结构体的组织方式与 `trapframe` 类似。题目要求将当前进程的 `pid` 存入 `usyscall` 页面，并且仅允许用户态对该页面执行读取操作（避免赋予多余权限带来安全隐患）。
 
-参考 `kernel/proc.c` 中对 `trapframe` 的处理方式，为 `usyscall` 在 `proc` 结构体中同样保留一份记录，代码如下：
+参考 `kernel/proc.c` 中对 `trapframe` 的处理方式，为 `usyscall` 在 `kernel/proc.h` 的 `proc` 结构体中同样保留一份记录，代码如下：
 
 ```c
 struct proc {
@@ -128,7 +141,7 @@ struct proc {
 };
 ```
 
-随后在分配 `proc` 的过程中一并初始化 `usyscall`，处理方式与 `trapframe` 一致；需要注意的是，必须在获取到分配好的 `pid` 之后，才能将该 `pid` 写入 `usyscall`：
+随后在 `kernel/proc.c` 的 `allocproc` 分配 `proc` 的过程中一并初始化 `usyscall`，处理方式与 `trapframe` 一致；需要注意的是，必须在获取到分配好的 `pid` 之后，才能将该 `pid` 写入 `usyscall`：
 
 ```c
 static struct proc*
@@ -271,11 +284,11 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
 }
 ```
 
-回到 lab 提出的问题：哪些系统调用可以通过这种机制被加速？答案是那些被频繁调用、且返回值频繁变化的只读型系统调用，例如获取当前时间或进程运行时长（类似 `time` 系统调用），这类数据可能每个 tick 都会发生变化。若每次读取都需要切换到内核态再返回用户态，这种上下文切换的开销在高频调用场景下会被显著放大；而通过共享页面直接读取，则可以省去这部分切换成本。
+回到 lab 提出的问题：哪些系统调用可以通过这种机制被加速？答案是那些被频繁调用、且返回值频繁变化的只读型系统调用，例如获取系统运行时间（xv6 中的 `uptime()`，类似 Unix 的 `time()`，每个 tick 都会更新一次）。若每次读取都需要切换到内核态再返回用户态，这种上下文切换的开销在高频调用场景下会被显著放大；而通过共享只读页面直接读取，则可以省去这部分切换成本（且像 `uptime()` 这类全局只读状态无需像 `USYSCALL` 那样按进程单独分配，所有进程映射同一张全局只读页即可）。
 
 ## Print a page table (easy)
 
-首先定位已提供框架的 `vmprint` 函数，位于 `kernel/vm.c` 中，其参数 `pagetable_t pagetable` 的类型本质上是一个 `uint64` 指针：
+首先定位已提供框架的 `vmprint` 函数，位于 `kernel/vm.c` 中，其参数 `pagetable_t pagetable` 的类型定义在 `kernel/riscv.h` 中，本质上是一个 `uint64` 指针：
 
 ```c
 typedef uint64 *pagetable_t; // 512 PTEs
@@ -353,9 +366,14 @@ vmprint(pagetable_t pagetable) {
 
 每一层对应的地址跨度需要根据该层级左移相应的位数（`PXSHIFT`），再乘以当前页表项在本级 512 个页表项中的索引 `i`，二者相加即可得到该页表项所覆盖虚拟地址范围的起始地址。
 
-## Use superpages (moderate)/(hard)
+回到题目问题（分析 `vmprint` 输出的叶子页及其与 `print_pgtbl()` 的关系）：
 
-引入超级页（superpage）的动机在于：页表本身也需要占用内存。若采用普通大页组织内存，会需要大量的 `pte` 记录，且这些 `pte` 分散在多级页表结构中，访问效率较低；而使用超级页后，单条页表项即可覆盖更大的地址范围，无需维护大量 `pte`，从而降低存储开销、提升访问效率。
+- **叶子页与权限**：`pgtbltest` 在 `ugetpid_test` 之后通过 `kpgtbl()` 调用 `vmprint(p->pagetable)`，打印出的第 3 层（`.. .. ..`）叶子 PTE 共 8 项——与前文 `print_pgtbl()` 看到的 7 个有效页（`0x0`/`0x1000` 用户代码段 `V|R|X|U`、`0x2000` 数据段 `V|R|W|U`、`0x3000` 栈保护页 `V|R|W` 无 `PTE_U`、`0x4000` 用户栈 `V|R|W|U`、`0x3fffffe000` `TRAPFRAME` `V|R|W`、`0x3ffffff000` `TRAMPOLINE` `V|R|X`）一一对应，并**多出刚映射好的 `0x3fffffd000`（`USYSCALL`，`V|R|U`，用户只读，经 `ugetpid_test` 读取后带上 `A` 位）**，同时 `0x2000` 因 `ugetpid_test` 写入全局变量而带上 `A|D` 位。
+- **与 `print_pgtbl()` 的区别**：`print_pgtbl()` 只按固定虚拟地址探测首尾各 10 页（含未映射的 `0x0` 项），而 `vmprint()` 跳过空表项并递归打印整个 Sv39 页表树，额外展示出低位仅含 `PTE_V`（`R=W=X=0`）的中间页表项：顶层 L2 只占用了第 `0` 项（`0x0`，低地址用户段）与第 `255` 项（`0x3fc0000000` → L1 第 `511` 项 `0x3fffe00000`，高地址的 `USYSCALL`/`TRAPFRAME`/`TRAMPOLINE`）。
+
+## Use superpages (moderate/hard)
+
+引入超级页（superpage）的动机在于：页表本身也需要占用内存。若采用普通页组织内存，会需要大量的 `pte` 记录，且这些 `pte` 分散在多级页表结构中，访问效率较低；而使用超级页后，单条页表项即可覆盖更大的地址范围，无需维护大量 `pte`，从而降低存储开销、提升访问效率。
 
 首先定位与超级页相关的宏定义与常量，包括所需的超级页数量，位置在 `kernel/riscv.h` 中：
 
@@ -366,7 +384,7 @@ vmprint(pagetable_t pagetable) {
 #define SUPERPGROUNDUP(sz)  (((sz)+SUPERPGSIZE-1) & ~(SUPERPGSIZE-1))
 ```
 
-随后进入 `kernel/kalloc.c`，仿照普通页表的组织方式定义对应的数据结构，并在分配普通页表之前，预先从物理内存中划出一部分地址空间留给超级页使用：
+随后进入 `kernel/kalloc.c`，仿照普通物理页的组织方式定义对应的数据结构，并在分配普通物理页之前，预先从物理内存中划出一部分地址空间留给超级页使用：
 
 ```c
 struct {
@@ -406,14 +424,13 @@ kinit()
 }
 ```
 
-上述代码的核心逻辑：首先将起始地址 `end` 向上对齐到最近的 2MB 边界，使用宏 `SUPERPGROUNDUP` 完成；`end` 到该对齐起始地址之间的这部分“零头”内存并不会被浪费，而是继续分配给普通页表使用。
+上述代码的核心逻辑：首先将起始地址 `end` 向上对齐到最近的 2MB 边界，使用宏 `SUPERPGROUNDUP` 完成；`end` 到该对齐起始地址之间的这部分“零头”内存并不会被浪费，而是继续分配给普通物理页使用。
 
-之后根据设定的数量 `SUPERPGAMOUNT` 依次划分出对应的超级页区域；划分完成后，剩余的内存全部交给普通页表使用。
+之后根据设定的数量 `SUPERPGAMOUNT` 依次划分出对应的超级页区域；划分完成后，剩余的内存全部交给普通物理页使用。
 
 接下来对照 `kfree` 与 `kalloc`，实现超级页对应的版本：
 
 ```c
-
 void
 superfree(void *pa)
 {
@@ -450,7 +467,7 @@ superalloc(void)
 }
 ```
 
-同时需要将这两个方法导出，以便测试程序调用，在 `kernel/defs.h` 中添加声明：
+同时需要在 `kernel/defs.h` 中添加这两个函数的声明，供 `kernel/vm.c` 等其他内核文件调用：
 
 ```c
 void*           superalloc(void);
@@ -459,7 +476,7 @@ void            superfree(void *);
 
 回到题目本身，题目建议以 `kernel/sysproc.c` 中的 `sys_sbrk` 函数作为切入点，该函数由 `sbrk` 系统调用触发。沿着调用路径可以找到 `growproc` 函数，它负责为 `sbrk` 预先分配内存。
 
-顺着 `sbrk` 追踪到 `growproc` 后可以发现，其内部实际调用了 `uvmalloc` 与 `uvmdealloc` 完成分配与释放。先看 `uvmalloc` 部分：在原有分配逻辑基础上增加一个判断——如果满足超级页的分配条件，则调用新增的超级页方法；否则仍沿用原有逻辑：
+顺着 `sbrk` 追踪到 `growproc` 后可以发现，其内部实际调用了 `kernel/vm.c` 中的 `uvmalloc` 与 `uvmdealloc` 完成分配与释放。先看 `uvmalloc` 部分：在原有分配逻辑基础上增加一个判断——如果满足超级页的分配条件，则调用新增的超级页方法；否则仍沿用原有逻辑：
 
 ```c
 uint64
@@ -722,11 +739,11 @@ superpg_demote(pagetable_t pagetable, uint64 va)
 }
 ```
 
-最后一步，需要修正题目原本给出的宏定义，原因在于给定的 `SUPERPGROUNDDOWN` 存在边界处理缺陷。
+最后一步，需要修正 `kernel/riscv.h` 中题目原本给出的宏定义，原因在于给定的 `SUPERPGROUNDDOWN` 存在边界处理缺陷。
 
 具体分析 `SUPERPGROUNDDOWN` 的实现：它先调用 `SUPERPGROUNDUP`，再减去一个完整的 `SUPERPGSIZE`。当地址本身没有对齐到 `SUPERPGSIZE` 时，这种做法是合理的；但当地址恰好已经对齐（例如地址正好是 2MB）时，`SUPERPGROUNDUP` 会原样返回该地址（因为它已经是对齐的），随后再减去一个 `SUPERPGSIZE`，结果就相当于多减了一整个超级页的大小——即向下取整反而跳过了正确的边界。
 
-```h
+```text
 SUPERPGROUNDDOWN(sz) = SUPERPGROUNDUP(sz) - SUPERPGSIZE
 
 第一步 SUPERPGROUNDUP(0x200000):
@@ -739,11 +756,11 @@ SUPERPGROUNDDOWN(sz) = SUPERPGROUNDUP(sz) - SUPERPGSIZE
 = 0x0             // ← 错误！本应还是 0x200000
 ```
 
-因此需要将该宏改为直接使用位运算完成向下取整：
+因此需要在 `kernel/riscv.h` 中将该宏改为直接使用位运算完成向下取整：
 
-```h
+```c
 #ifdef LAB_PGTBL
-#define SUPERPGAMOUNT 16 // assume we only need 5 super page table
+#define SUPERPGAMOUNT 16 // assume we only need 16 super page table
 #define SUPERPGSIZE (2 * (1 << 20)) // bytes per page
 #define SUPERPGROUNDUP(sz)  (((sz)+SUPERPGSIZE-1) & ~(SUPERPGSIZE-1))
 // the following is the given one, this will delete one more super page size

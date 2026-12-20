@@ -2,11 +2,11 @@
 
 [English](./lab2-xv6-system-calls-solution.md) · [中文](./lab2-xv6-system-calls-solution-zh.md)
 
-**目标简述：** 理解系统调用（System Call）机制，以及用户态（User Mode）与内核态（Kernel Mode）之间的切换过程
+**目标简述：** 理解系统调用（System Call）机制，以及用户态（User Mode）与内核态（Kernel Mode）之间的切换过程。
 
-**实验难度：** `Using GDB` (Easy) · `Sandbox a command` (moderate) · `Sandbox with allowed pathnames` (easy) · `Attack xv6` (moderate)
+**实验难度：** `Using GDB` (easy) · `Sandbox a command` (moderate) · `Sandbox with allowed pathnames` (easy) · `Attack xv6` (moderate)
 
-## Using GDB (Easy)
+## Using GDB (easy)
 
 首先，实验要求同时开启两个终端窗口，一个运行 `make qemu-gdb`，另一个运行 `gdb`，以验证 GDB 安装是否完整。本实验在 macOS 环境下进行，因此部分配置与课程标准环境略有不同，需要额外安装适配 RISC-V 架构的 GDB 版本。
 
@@ -134,10 +134,10 @@ init 进程启动
   2    0    0    0    0    0    0    2    2
 0010 0000 0000 0000 0000 0000 0000 0010 0010
 
-bit 1  (SIE)  = 1  → 当前 Supervisor 模式中断使能
-bit 5  (SPIE) = 1  → trap 发生前，中断处于开启状态
-bit 8  (SPP)  = 0  → trap 发生前的特权级
-bit 33 (SD)   = 1  → 浮点/向量状态寄存器存在脏状态（次要）
+bit 1     (SIE)      = 1    → 当前 Supervisor 模式中断使能
+bit 5     (SPIE)     = 1    → trap 发生前，中断处于开启状态
+bit 8     (SPP)      = 0    → trap 发生前的特权级
+bit 33:32 (UXL[1:0]) = 0b10 → 用户态（U-mode）为 64 位模式（RV64）
 ```
 
 其中最关键的是 **SPP（bit 8）= 0**。
@@ -217,23 +217,30 @@ syscall(void)
 
 ### Q5: 内核为何崩溃？提示：参考教材图 3-3，地址 0 是否在内核地址空间中有映射？scause 的值是否印证了这一点？
 
-根据教材图 3-3，xv6 内核的地址空间布局如下：
+根据教材图 3-3（对应 `kernel/memlayout.h` 与 `kernel/vm.c` 中的 `kvmmake()`），RISC-V xv6 内核的虚拟地址空间布局如下：
 
 ```
-0xFFFFFFFF         ┌─────────────────┐
-                   │   DEVSPACE      │  （硬件设备映射区）
-0x80100000         ├─────────────────┤
-                   │   kernel text   │  （内核代码，从 0x80000000 开始）
-                   │   kernel data   │
-                   │   free memory   │
-0x80000000         ├─────────────────┤  ← 内核地址空间起始
-                   │                 │
-                   │   (unmapped)    │  ← 此区域无任何页表映射
-                   │                 │
-0x00000000         └─────────────────┘  ← 地址 0x0 位于此处
+MAXVA (0x4000000000) ┌──────────────────────────┐
+                     │ TRAMPOLINE               │  (MAXVA - PGSIZE)
+                     │ KSTACKs + guard pages    │
+                     ├──────────────────────────┤
+                     │        (unmapped)        │
+0x88000000           ├──────────────────────────┤  ← PHYSTOP
+                     │ free memory              │
+                     │ kernel data              │
+                     │ kernel text              │
+0x80000000           ├──────────────────────────┤  ← KERNBASE
+                     │        (unmapped)        │
+                     ├──────────────────────────┤
+                     │ VIRTIO0                  │  (0x10001000)
+                     │ UART0                    │  (0x10000000)
+                     │ PLIC                     │  (0x0C000000)
+0x0C000000           ├──────────────────────────┤
+                     │        (unmapped)        │  ← 此区域无任何页表映射
+0x00000000           └──────────────────────────┘  ← 地址 0x0 位于此处
 ```
 
-地址 `0x0` 位于内核页表的未映射区域。当 CPU 执行 `lw a3, 0(zero)` 时，MMU 查询页表后发现该虚拟地址无有效映射，随即触发异常。
+地址 `0x0` 位于 `PLIC`（`0x0C000000`）下方的未映射区域。当 CPU 执行 `lw a3, 0(zero)` 时，MMU 查询页表后发现该虚拟地址无有效映射，随即触发异常。
 
 查阅 RISC-V 特权手册，`scause = 0xd`（十进制 13）对应 **Load page fault**，其定义正是：试图从一个虚拟地址读取数据，但页表中不存在对应的有效映射。
 
@@ -313,14 +320,14 @@ sys_interpose(void)
   argint(0, &n);
   printf("mask: %d\n", n);
   return 0;
-} No newline at end of file
+}
 ```
 
 > recording the mask argument in a new field in the proc structure (see kernel/proc.h).
 
-根据提示，直接去proc结构体里面加上一个`int mask;`,然后开始修改内核里面的fork实现。
+根据提示，直接去 `kernel/proc.h` 的 `proc` 结构体里面加上一个 `int mask;`，然后开始修改内核里面的 fork 实现。
 
-首先我们需要把用户的传参写到pro里面来持久化保存状态，通过myproc()来拿现在的proc，然后直接写入就好
+首先我们需要把用户的传参写到 `proc` 里面来持久化保存状态，通过 `myproc()` 来拿现在的 `proc`，然后直接写入就好：
 
 ```c
 uint64
@@ -364,8 +371,8 @@ kfork(void)
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
 
-  ···
-
+  // ...
+}
 ```
 
 最后在 `kernel/syscall.c` 的 `syscall()` 函数中实现拦截。如果当前proc需要访问的系统权限已经被mask设置拒绝，那就直接拒绝调用。
@@ -402,7 +409,7 @@ syscall(void)
 
 这个任务读起来比较绕口，意思是添加第二个传参（允许访问的路径），如果路径名在允许访问的路径里，即使已经屏蔽了open或者exec这两个方法，操作系统需要依然让它进行这两种操作。
 
-在 `proc` 结构体中新增 `char path[MAXPATH]` 字段，在 `sys_interpose()` 中用 `argstr(1, path, MAXPATH)` 读取第二个参数，并以 `safestrcpy()` 写入 proc：
+在 `kernel/proc.h` 的 `proc` 结构体中新增 `char path[MAXPATH];` 字段，在 `kernel/sysproc.c` 的 `sys_interpose()` 中用 `argstr(1, path, MAXPATH)` 读取第二个参数，并以 `safestrcpy()` 写入 `proc`：
 
 ```c
 uint64
@@ -425,7 +432,7 @@ sys_interpose(void)
 }
 ```
 
-fork 时同样需要继承 path，在 `kfork()` 中补上 `safestrcpy(np->path, p->path, sizeof(p->path))`。
+fork 时同样需要继承 `path`，在 `kernel/proc.c` 的 `kfork()` 中补上 `safestrcpy(np->path, p->path, sizeof(p->path));`。
 
 `open` 和 `exec` 被 mask 时，不能在 `syscall()` 层直接拒绝，因为此时还不知道路径参数是什么。需要让它们进入各自的处理函数后再做判断，因此在 `syscall()` 的拦截逻辑中为这两个 syscall 加上例外：
 
@@ -438,7 +445,7 @@ if ((p->mask >> num) & 1) {
 }
 ```
 
-路径检查分别在 `kernel/sysfile.c` 的 `sys_open()` 和 `sys_exec()` 中完成。以 `sys_open()` 为例，在 `argstr()` 读取路径之后、`begin_op()` 之前插入：
+路径检查分别在 `kernel/sysfile.c` 的 `sys_open()` 和 `sys_exec()` 中完成。先在 `kernel/sysfile.c` 顶部添加 `#include "syscall.h"`（引入 `SYS_open` 与 `SYS_exec` 宏），再在 `sys_open()` 的 `argstr()` 读取路径之后、`begin_op()` 之前插入：
 
 ```c
 struct proc *p = myproc();
@@ -467,11 +474,11 @@ if ((p->mask >> SYS_exec) & 1) {
 lab问题里面描述，清除新分配页面的逻辑被去掉了，然后将垃圾数据放进空闲页面的逻辑也被省略了。
 这就导致了新分配的内存里面会残留老的数据，如果有敏感数据，那就能直接被恶意程序读到了。
 
-需要实现`user/attack.c`方法，把之前写入的敏感数据读出来。
+需要实现 `user/attack.c`，把 `user/secret.c` 之前写入内存的敏感数据读出来。
 
-这里用了`strcpy(data, "This may help.");`来定位，感觉有点像网页爬虫里面用html .id和css classname来定位数据。
+查看 `user/secret.c` 可知它通过 `strcpy(data, "This may help.");` 和 `strcpy(data + 16, argv[1]);` 写入标记与秘密字符串。这里用 `"This may help."` 来定位，感觉有点像网页爬虫里面用 html `.id` 和 css classname 来定位数据。
 
-因为"This may help." 是固定的标记字符串，敏感数据紧随其后偏移 16 字节。扫描申请到的内存，找到该标记后直接打印偏移 16 字节处的内容
+因为 `"This may help."` 是固定的标记字符串，敏感数据紧随其后偏移 16 字节。扫描申请到的内存，找到该标记后直接打印偏移 16 字节处的内容：
 
 ```c
 #include "kernel/types.h"
@@ -495,9 +502,7 @@ main(void) {
 }
 ```
 
-测试生成的秘密字符串保证只包含数字以及大小写字母。可以用手动判断是否完结。
-
-或者找到后可以直接print，因为%s会自动帮你把字符串截断。
+测试生成的秘密字符串保证只包含数字以及大小写字母，既可以手动逐字节判断是否结束，也可以直接用 `%s` 打印——因为 `user/secret.c` 中的 `strcpy` 会一并写入结尾的 `'\0'`，`%s` 会自动在空字符处截断。
 
 ## Lab 2 整体测试
 

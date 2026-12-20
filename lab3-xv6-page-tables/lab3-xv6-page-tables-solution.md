@@ -82,6 +82,19 @@ Across the first two entries, `va` increases by only `0x1000`, yet `pa` jumps fr
 
 ![perm](./2026-07-08%2022.28.10.png)
 
+Using the flag layout above, the pages printed by `print_pgtbl` break down as follows:
+
+| Virtual Address (`va`) | Logical Content | Permission Bits (`perm`) |
+| :--- | :--- | :--- |
+| `0x0`, `0x1000` | User text (code) | `0x5B` (`V\|R\|X\|U\|A`, user read/execute) |
+| `0x2000` | User data/bss | `0x17` (`V\|R\|W\|U`, user read/write) |
+| `0x3000` | Stack guard page | `0x7` (`V\|R\|W`, **no `PTE_U`**, traps on stack overflow) |
+| `0x4000` | User stack | `0xD7` (`V\|R\|W\|U\|A\|D`, user read/write) |
+| `0x3FFFFFD000` | `USYSCALL` (unmapped so far) | `0x0` (causing `ugetpid_test` to immediately fault with `scause 0xd` at `stval=0x3fffffd000`) |
+| `0x3FFFFFE000` | `TRAPFRAME` | `0xC7` (`V\|R\|W\|A\|D`, no `PTE_U`, kernel read/write only) |
+| `0x3FFFFFF000` | `TRAMPOLINE` | `0x4B` (`V\|R\|X\|A`, no `PTE_U`, kernel read/execute only) |
+| `0x5000`–`0x9000`, `0x3FFFFF6000`–`0x3FFFFFC000` | Unmapped space | `0x0` |
+
 ## Speed Up System Calls (easy)
 
 The goal is to set up a read-only memory region shared between user space and the kernel so that certain system calls can avoid repeated user-to-kernel mode switches. Following the lab hints, start by inspecting the `USYSCALL` layout and data structure defined in `kernel/memlayout.h`:
@@ -271,7 +284,7 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
 }
 ```
 
-Finally, consider the conceptual question posed by the lab: which other system calls could be sped up with this mechanism? Good candidates are frequently invoked, read-only system calls whose return values change often, such as querying the current time or system uptime (for example, `uptime()` in xv6, analogous to `time()` in Unix, where the tick count updates on every timer interrupt). If every query requires trapping into the kernel and returning to user space, that mode-switch overhead compounds significantly under high call frequency; reading the value directly from a shared read-only page eliminates the crossing altogether.
+Finally, consider the conceptual question posed by the lab: which other system calls could be sped up with this mechanism? Good candidates are frequently invoked, read-only system calls whose return values change often, such as querying the current time or system uptime (for example, `uptime()` in xv6, analogous to `time()` in Unix, where the tick count updates on every timer interrupt). If every query requires trapping into the kernel and returning to user space, that mode-switch overhead compounds significantly under high call frequency; reading the value directly from a shared read-only page eliminates the crossing altogether (and unlike per-process `USYSCALL` data such as `pid`, global read-only state like `ticks` can even share a single physical page mapped read-only into every process).
 
 ## Print a Page Table (easy)
 
@@ -354,6 +367,11 @@ To summarize the traversal logic:
 - `(pte & PTE_V) == 0` indicates an invalid (unused) entry, which we skip.
 - `(pte & (PTE_R|PTE_W|PTE_X)) == 0` indicates an internal PTE pointing to a lower-level page table, so we recurse on `PTE2PA(pte)` in a depth-first traversal (DFS).
 - The trickiest part is computing each entry's starting virtual address `child` from `va`, `level`, and `i`: at each recursion depth, `span = 1ULL << PXSHIFT(3 - level)` computes the virtual address span covered by a single PTE at that level. Multiplying `span` by the entry's index `i` among the 512 PTEs and adding it to the parent's base virtual address `va` (`child = va + i * span`) yields the starting virtual address mapped by that entry.
+
+Returning to the lab question (analyzing the leaf pages in `vmprint` and how they relate to `print_pgtbl()`):
+
+- **Leaf pages and permissions:** In `pgtbltest`, `kpgtbl()` invokes `vmprint(p->pagetable)` right after `ugetpid_test()`. Its 8 level-3 (`.. .. ..`) leaf PTEs correspond directly to the 7 mapped pages from `print_pgtbl()` (`0x0`/`0x1000` user text `V|R|X|U`, `0x2000` data/bss `V|R|W|U`, `0x3000` stack guard `V|R|W` without `PTE_U`, `0x4000` user stack `V|R|W|U`, `0x3fffffe000` `TRAPFRAME` `V|R|W`, `0x3ffffff000` `TRAMPOLINE` `V|R|X`) **plus** the newly mapped `0x3fffffd000` (`USYSCALL`, `V|R|U` user read-only, with `PTE_A` set after `ugetpid()` reads it); `0x2000` also picks up `A|D` once `ugetpid_test()` writes to global data.
+- **Relation to `print_pgtbl()`:** Whereas `print_pgtbl()` probes fixed virtual addresses at the bottom and top of the address space (including unmapped `0x0` entries), `vmprint()` skips invalid PTEs and walks the full Sv39 hierarchy, exposing the internal L2 (`..`) and L1 (`.. ..`) page-table entries (`PTE_V` only, `R=W=X=0`): the root page table uses only entry `0` (`0x0` for low user pages) and entry `255` (`0x3fc0000000` → L1 entry `511` at `0x3fffe00000` for `USYSCALL`, `TRAPFRAME`, and `TRAMPOLINE`).
 
 ## Use Superpages (moderate/hard)
 
@@ -738,7 +756,7 @@ Step 2:
 = 0x0             // wrong! expected 0x200000
 ```
 
-Replace the macro with a direct bitmask that clears the low 21 bits:
+Replace the macro in `kernel/riscv.h` with a direct bitmask that clears the low 21 bits:
 
 ```c
 #ifdef LAB_PGTBL

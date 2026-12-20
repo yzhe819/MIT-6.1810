@@ -131,10 +131,10 @@ Expanded in binary:
   2    0    0    0    0    0    0    2    2
 0010 0000 0000 0000 0000 0000 0000 0010 0010
 
-bit 1  (SIE)  = 1  → Supervisor interrupt enable
-bit 5  (SPIE) = 1  → Interrupts were enabled before the trap
-bit 8  (SPP)  = 0  → Privilege level before the trap
-bit 33 (SD)   = 1  → Floating-point/vector state is dirty (minor)
+bit 1      (SIE)      = 1    → Supervisor interrupt enable
+bit 5      (SPIE)     = 1    → Interrupts were enabled before the trap
+bit 8      (SPP)      = 0    → Privilege level before the trap
+bits 33:32 (UXL[1:0]) = 0b10 → U-mode XLEN is 64-bit (RV64)
 ```
 
 The key field is **SPP (bit 8) = 0**.
@@ -214,23 +214,30 @@ Continuing execution, the program stops at the breakpoint as expected — the in
 
 ### Q5: Why did the kernel crash? Hint: look at figure 3-3 in the textbook. Is address 0 mapped in the kernel address space? Does the value of scause confirm this?
 
-From textbook figure 3-3, xv6's kernel address space layout is as follows:
+From textbook figure 3-3 (matching `kernel/memlayout.h` and `kvmmake()` in `kernel/vm.c`), RISC-V xv6's kernel virtual address space layout is as follows:
 
 ```
-0xFFFFFFFF         ┌─────────────────┐
-                   │   DEVSPACE      │  (memory-mapped devices)
-0x80100000         ├─────────────────┤
-                   │   kernel text   │  (kernel code, starting at 0x80000000)
-                   │   kernel data   │
-                   │   free memory   │
-0x80000000         ├─────────────────┤  ← kernel address space starts here
-                   │                 │
-                   │   (unmapped)    │  ← no page table entries here
-                   │                 │
-0x00000000         └─────────────────┘  ← address 0x0 is here
+MAXVA (0x4000000000) ┌──────────────────────────┐
+                     │ TRAMPOLINE               │  (MAXVA - PGSIZE)
+                     │ KSTACKs + guard pages    │
+                     ├──────────────────────────┤
+                     │        (unmapped)        │
+0x88000000           ├──────────────────────────┤  ← PHYSTOP
+                     │ free memory              │
+                     │ kernel data              │
+                     │ kernel text              │
+0x80000000           ├──────────────────────────┤  ← KERNBASE
+                     │        (unmapped)        │
+                     ├──────────────────────────┤
+                     │ VIRTIO0                  │  (0x10001000)
+                     │ UART0                    │  (0x10000000)
+                     │ PLIC                     │  (0x0C000000)
+0x0C000000           ├──────────────────────────┤
+                     │        (unmapped)        │  ← no page-table entries here
+0x00000000           └──────────────────────────┘  ← address 0x0 is here
 ```
 
-Address `0x0` falls in the unmapped region of the kernel page table. When the CPU executes `lw a3, 0(zero)`, the MMU finds no valid mapping for that virtual address and raises an exception.
+Address `0x0` falls in the unmapped region below `PLIC` (`0x0C000000`). When the CPU executes `lw a3, 0(zero)`, the MMU finds no valid mapping for that virtual address and raises an exception.
 
 According to the RISC-V privileged spec, `scause = 0xd` (decimal 13) corresponds to a **load page fault** — exactly what happens when a load instruction targets a virtual address with no valid page table entry.
 
@@ -264,7 +271,7 @@ Results:
 
 `init` is the first user process created at boot, and its pid is always 1. The panic occurred while this process was executing its very first system call — `open("console", O_RDWR)` — which is consistent with everything observed above.
 
-## Sandbox a command (moderate)
+## Sandbox a command (Moderate)
 
 Following the lab hints, start by adding `$U/_sandbox` to `UPROGS` in the `Makefile`, adding the function prototype `int interpose(int, char*);` to `user/user.h`, and registering the stub in `user/usys.pl`. That covers everything on the user side.
 
@@ -313,7 +320,7 @@ sys_interpose(void)
 
 > recording the mask argument in a new field in the proc structure (see kernel/proc.h).
 
-Following the hint, add `int mask;` to the `proc` struct. Then update `sys_interpose()` to persist the value by writing it into the current process via `myproc()`:
+Following the hint, add `int mask;` to the `proc` struct in `kernel/proc.h`. Then update `sys_interpose()` in `kernel/sysproc.c` to persist the value by writing it into the current process via `myproc()`:
 
 ```c
 uint64
@@ -356,7 +363,8 @@ kfork(void)
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
 
-  ···
+  // ...
+}
 ```
 
 Finally, enforce the restriction in the `syscall()` function in `kernel/syscall.c`. If the current syscall number has its corresponding bit set in the mask, reject it immediately. Since only one syscall number is handled per invocation, a single bit-shift check is enough:
@@ -391,7 +399,7 @@ syscall(void)
 
 The wording here is a bit convoluted. In plain terms: add a second argument to `interpose` specifying an allowed path. Even if `open` or `exec` is blocked by the mask, the call should go through if the path matches.
 
-Add a `char path[MAXPATH]` field to the `proc` struct. In `sys_interpose()`, read the second argument with `argstr(1, path, MAXPATH)` and store it using `safestrcpy()` — direct pointer assignment won't work here:
+Add a `char path[MAXPATH];` field to `struct proc` in `kernel/proc.h`. In `sys_interpose()` (`kernel/sysproc.c`), read the second argument with `argstr(1, path, MAXPATH)` and store it using `safestrcpy()` — direct pointer assignment won't work here:
 
 ```c
 uint64
@@ -413,7 +421,7 @@ sys_interpose(void)
 }
 ```
 
-The path also needs to be inherited on fork, so add `safestrcpy(np->path, p->path, sizeof(p->path))` alongside the mask copy in `kfork()`.
+The path also needs to be inherited on fork, so add `safestrcpy(np->path, p->path, sizeof(p->path));` alongside the mask copy in `kfork()` (`kernel/proc.c`).
 
 When `open` or `exec` is masked, they cannot be rejected outright in `syscall()` — the path argument isn't known at that point. Instead, let them fall through to their own handlers, which can then do the path check. Add an exception in `syscall()` for these two:
 
@@ -426,7 +434,7 @@ if ((p->mask >> num) & 1) {
 }
 ```
 
-The path check itself goes in `sys_open()` and `sys_exec()` in `kernel/sysfile.c`. For `sys_open()`, insert the check after `argstr()` reads the path but before `begin_op()`:
+The path check itself goes in `sys_open()` and `sys_exec()` in `kernel/sysfile.c`. First add `#include "syscall.h"` at the top of `kernel/sysfile.c` (for `SYS_open` and `SYS_exec`), then insert the check in `sys_open()` after `argstr()` reads the path and before `begin_op()`:
 
 ```c
 struct proc *p = myproc();
@@ -454,16 +462,16 @@ The logic is a bit layered — the mask determines whether a path check is neede
 
 The lab description explains that the logic for zeroing newly allocated pages has been removed, as has the code that fills freed pages with garbage data. The result is that newly allocated memory retains whatever was left behind by its previous owner. If that previous owner wrote something sensitive, any program that gets the same physical page can simply read it.
 
-The goal is to implement `user/attack.c` to recover the secret that `secret.c` wrote to memory.
+The goal is to implement `user/attack.c` to recover the secret that `user/secret.c` wrote to memory.
 
-The key to locating the secret lies in `secret.c`'s write pattern:
+The key to locating the secret lies in `user/secret.c`'s write pattern:
 
 ```c
 strcpy(data, "This may help.");
 strcpy(data + 16, argv[1]);
 ```
 
-`"This may help."` is a fixed marker string, and the secret sits exactly 16 bytes after it — not unlike using an HTML id or CSS class name to anchor a web scraper. Scanning the allocated memory for that marker and printing what follows is all that's needed. `printf`'s `%s` stops at `'\0'` automatically, so no manual boundary handling is required:
+`"This may help."` is a fixed marker string, and the secret sits exactly 16 bytes after it — not unlike using an HTML id or CSS class name to anchor a web scraper. Scanning the allocated memory for that marker and printing what follows is all that's needed:
 
 ```c
 #include "kernel/types.h"
@@ -471,9 +479,8 @@ strcpy(data + 16, argv[1]);
 
 #define DATASIZE (8 * 4096)
 
-int
-main(void)
-{
+int 
+main(void) {
   char *mem = sbrk(DATASIZE);
   const char *hint = "This may help.";
 
@@ -488,7 +495,7 @@ main(void)
 }
 ```
 
-The test only guarantees that the secret contains alphanumeric characters, but since `%s` handles termination automatically, no additional filtering is needed.
+Since the test secret is guaranteed to be alphanumeric, you could scan manually until a non-alphanumeric byte — or simply print it with `%s`, because `strcpy` in `user/secret.c` writes the trailing `'\0'` and `%s` stops there automatically.
 
 ## Full Lab 2 Test
 

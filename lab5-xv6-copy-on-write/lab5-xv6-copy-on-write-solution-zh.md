@@ -4,7 +4,7 @@
 
 **目标简述：** 在 xv6 中实现 COW fork：初始共享物理页、写入时按需复制，并正确维护物理页引用计数。
 
-**实验难度：** `implement copy-on-write fork`
+**实验难度：** `implement copy-on-write fork` (hard)
 
 ## Implement copy-on-write fork (hard)
 
@@ -29,7 +29,7 @@ uint8 counter[(PHYSTOP - KERNBASE)/PGSIZE];
 
 接着在 `kernel/riscv.h` 中定义一个宏，方便后续根据物理地址找到对应页面在计数数组中的索引：
 
-```h
+```c
 #define PA2IDX(pa) (((uint64)(pa) - KERNBASE) / PGSIZE) // find the index of specific page
 ```
 
@@ -61,7 +61,7 @@ decrefcnt(void *pa)
 
 然后在 `kernel/defs.h` 中导出这两个方法：
 
-```h
+```c
 void            kfree(void *);
 void            kinit(void);
 uint8           increfcnt(void *);
@@ -147,11 +147,11 @@ freerange(void *pa_start, void *pa_end)
 
 首先需要定义一个 bit 位来记录某个页面正处于 COW 状态，在 `kernel/riscv.h` 中加入：
 
-```h
+```c
 #define PTE_C (1L << 8)
 ```
 
-然后修改 `uvmcopy` 函数，如下：
+然后修改 `kernel/vm.c` 中的 `uvmcopy` 函数，如下：
 
 ```c
 int
@@ -192,11 +192,11 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 }
 ```
 
-这段代码的逻辑是：取得页面的 `flags` 后，判断该页是否有写权限，如果有，就去掉写权限并将其标记为 COW 状态；然后将对应的物理地址 `pa`（父进程的）与子进程的 pagetable 建立映射关系；最后将该物理地址的引用计数加一。
+这段代码的逻辑是：取得页面的 `flags` 后，判断该页是否有写权限，如果有，就去掉写权限并将其标记为 COW 状态，并**写回父进程自己的 PTE**（使父进程后续写入也会触发缺页）；然后将对应的物理地址 `pa`（父进程的）与子进程的 pagetable 建立映射关系；最后将该物理地址的引用计数加一。
 
 ### usertrap 与 vmfault
 
-接着检查 `usertrap(void)` 函数，可以发现这部分正是留给实现者完成的内容：
+`kernel/trap.c` 中的 `usertrap(void)` 已经捕获了用户态缺页异常并转发给 `vmfault()`，这部分 starter 代码无需修改：
 
 ```c
 } else if((r_scause() == 15 || r_scause() == 13) &&
@@ -206,7 +206,7 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 
 > `scause` 为 15 表示 store page fault，为 13 表示 load page fault。
 
-以下是修改完成后的 `vmfault` 代码。根据上面的提示可以知道：写操作时传入的 `read` 参数为 0，因此当 `read` 等于 1 时直接 `return 0`；主要改动都发生在 `if(ismapped(pagetable, va))` 这一分支内。
+以下是 `kernel/vm.c` 中修改完成后的 `vmfault` 代码。根据上面的调用可以知道：写操作时传入的 `read` 参数为 0，因此对已映射页面当 `read` 等于 1 时直接 `return 0`；主要改动都发生在 `if(ismapped(pagetable, va))` 这一分支内。
 
 ```c
 uint64
@@ -255,17 +255,17 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
 }
 ```
 
-逻辑如下：只有当对已经存在映射的页面进行写操作时（正是子进程真正发生写入的情况），才会用 `va` 找到对应的 `pte`，并检查其是否处于 COW 状态；只有在 COW 状态下，才会新建内存空间并完成三件事：
+逻辑如下：只有当父进程或子进程对已经存在映射的页面进行写操作时，才会用 `va` 找到对应的 `pte`，并检查其是否处于 COW 状态；只有在 COW 状态下，才会新建内存空间并完成三件事：
 
 1. 更新 `pte` 的 flags——这些全新的页面不再需要 COW 标识，并且完全可写；
-2. 将旧数据复制过去；
-3. 尝试释放旧内存（调用 `kfree`），以减少一次引用计数，因为子进程不再需要这个旧的物理页面。
+2. 将旧数据复制过去并更新 `pte` 指向新页面；
+3. 尝试释放旧内存（调用 `kfree`），以减少一次引用计数，因为当前写入的进程不再需要这个旧的共享物理页面（若计数归零则真正回收）。
 
 ### 修改 copyout
 
 最后只需要修改 `copyout`，即完成了整个实现。
 
-在 `kernel/vm.c` 中，需要对 `pte` 多加一层判断：如果当前 `pte` 正处于 COW 状态，就调用刚刚修改好的 `vmfault` 为其重新分配对应内存并更新 `pa0`；如果分配失败（`pa0 == 0`），则直接返回 -1。
+在 `kernel/vm.c` 中，需要对 `pte` 多加一层判断：如果当前 `pte` 正处于 COW 状态，就调用刚刚修改好的 `vmfault` 为其重新分配对应内存并更新 `pa0`；如果分配失败（`pa0 == 0`），则直接返回 -1；如果既非 COW 页又无写权限（`(*pte & PTE_W) == 0`），则拒绝写入并返回 -1。
 
 ```c
 int
@@ -312,13 +312,13 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 
 最后再回顾一下，为什么需要修改 `copyout`？原因很简单：内核态向用户内存写入数据时不会触发 page fault，因此需要手动判断该内存页是否处于 COW 状态；如果是，就按照默认逻辑为其重新分配一个页面后再继续写入，所以需要为其额外补上这部分逻辑。
 
-运行一下测试命令`cowtest`，可以得到下面输出：
+运行一下测试命令 `cowtest`，可以得到下面输出：
 
 ![2026-07-12 03.26.44](./2026-07-12%2003.26.44.png)
 
 ## 想法思考
 
-> 为什么只对物理内存做 COW，而不直接一步到位——直接复制整个父进程的页表结构，等到真正需要的时候再添加新的映射，岂不是更加 lazy、更加简洁？
+> 为什么只对物理内存做 COW，而不直接一步到位——不直接复制整个父进程的页表结构，等到真正需要的时候再添加新的映射，岂不是更加 lazy、更加简洁？
 
 首先，复制页表数据远比复制用户数据便宜：复制用户数据是复制整个物理内存页里的全部内容，而复制一条页表项只是修改一个八字节的整数。
 
