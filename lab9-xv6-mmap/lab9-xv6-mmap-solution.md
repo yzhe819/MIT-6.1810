@@ -1,42 +1,44 @@
-# Lab 9 Report (AI)
+# Lab 9 Report
 
-**Objective Summary:** Implement file-backed lazy memory mapping (`mmap`/`munmap`) in xv6, including VMA management, page fault-triggered allocation and loading, shared mapping write-back, and mapping handling under `fork`/`exit`.
+[English](./lab9-xv6-mmap-solution.md) · [中文](./lab9-xv6-mmap-solution-zh.md)
 
-**Experiment Difficulty:** `mmap/munmap` (hard) · `VMA + Page Fault Handling Path` (hard)
+**Overview:** Implement lazy file-backed memory mapping (`mmap`/`munmap`) in xv6, including VMA tracking, page-fault-driven allocation and file loading, write-back for shared mappings, and mapping handling across `fork`/`exit`.
+
+**Difficulty:** `mmap/munmap` (hard) · `VMA + page-fault path` (hard)
 
 ## `mmap` (hard)
 
-This article is an implementation note for [MIT 6.1810 Lab: mmap](https://pdos.csail.mit.edu/6.1810/2025/labs/mmap.html). There is only one task in this lab, but it's a classic one—from MIT 6.828 to MIT 6.S081, and now 6.1810, `mmap`/`munmap` has always been the finale lab task.
+These are my implementation notes for [MIT 6.1810 Lab: mmap](https://pdos.csail.mit.edu/6.1810/2025/labs/mmap.html). The lab has only a single exercise, but it is a classic—from MIT 6.828 to 6.S081 and now 6.1810, `mmap`/`munmap` has always been the capstone lab.
 
-This lab requires us to add two system calls, `mmap` and `munmap`, in xv6, with the focus on supporting memory-mapped files. In short, it allows a file to be "mapped" into the address space of a process, so the process can directly read and write this address range as if it were memory. Under the hood, the kernel is responsible for transferring data between memory and disk files, without the user needing to explicitly call `read`/`write`.
+The goal is to add the `mmap` and `munmap` system calls to xv6 with a focus on memory-mapped files. Once a file is mapped into a process's address space, the process can read and write that address range directly like regular memory while the kernel handles transferring data between memory and disk behind the scenes, without explicit `read`/`write` calls.
 
-There are a few points that require special attention:
+Key details to keep in mind:
 
-- **Lazy allocation**: When `mmap` is called, physical memory is not actually allocated, nor is the file content read. It only "reserves" an area in the process's address space. The actual physical page allocation and file content loading occur after the first access to this memory triggers a page fault—which means "load on demand."
-- **Recycling and write-back in `munmap`**: `munmap` is responsible for revoking the mapping and freeing the corresponding physical memory; if this mapping is `MAP_SHARED` and the memory content has been modified, it also needs to write this part of the content back to the original file on the disk.
-- **Mapping relationships during `fork`/`exit`**: When a child process is created via `fork`, it should inherit the mapping relationships of the parent process. When a process calls `exit`, it also needs to perform a write-back and cleanup equivalent to calling `munmap` on all its `MAP_SHARED` mappings.
+- **Lazy allocation:** Calling `mmap` does not allocate physical memory or read the file right away—it only reserves a range in the process's virtual address space. Physical page allocation and file loading happen on demand, triggered by a page fault on the first access.
+- **Unmapping and write-back in `munmap`:** `munmap` tears down the mapping and frees its physical pages. If the mapping is `MAP_SHARED` and its pages have been modified, those changes must also be written back to the underlying file on disk.
+- **Handling mappings across `fork` and `exit`:** A child created by `fork` must inherit its parent's mappings. When a process exits, it must flush and clean up all of its `MAP_SHARED` mappings just as if `munmap` had been called on them.
 
-### System Call Registration
+### System call registration
 
-The first step is to register the two new system calls, `mmap` and `munmap`, in xv6. The steps are exactly the same as adding system calls in previous labs—configure `kernel/syscall.h` (add system call numbers), `kernel/syscall.c` (register to the call table), `user/user.h`, and `user/usys.pl` (export to user space), and finally add `mmaptest` to the `UPROGS` in the `Makefile`. We won't implement the specific logic in this step; just let `sys_mmap`/`sys_munmap` directly return `-1` so that `user/mmaptest.c` can compile and run. At this point, running the test will show that it gets stuck on the first `mmap` call.
+Start by wiring up the `mmap` and `munmap` system calls in xv6. The plumbing is the same as in earlier labs: add the syscall numbers in `kernel/syscall.h`, register them in the dispatch table in `kernel/syscall.c`, expose them to user space via `user/user.h` and `user/usys.pl`, and add `mmaptest` to `UPROGS` in the `Makefile`. Leave `sys_mmap` and `sys_munmap` as stubs that simply return `-1` for now so `user/mmaptest.c` compiles and runs—at this point, running `mmaptest` will fail right on the first `mmap` call.
 
-### VMA Data Structure
+### VMA data structure
 
-Next, we need to define a data structure `vma` (virtual memory area). Since a process might map multiple files simultaneously, we need an array to record which areas are currently mapped and the detailed information for each area.
+Next, define a `vma` (virtual memory area) structure. Because a process can map multiple files at the same time, each process needs an array to track its active mappings and their metadata.
 
-First, define the maximum number of `vma`s each process can have in `kernel/param.h`:
+First, define the per-process VMA limit in `kernel/param.h`:
 
-> Each process can maintain up to 16 mapped areas simultaneously—this number is also the suggested size in the hints, which is sufficient for `mmaptest`.
+> Up to 16 active mappings per process—this is the size recommended in the lab hints and is plenty for `mmaptest`.
 
-```h
+```c
 #define MAXPATH      128   // maximum file path name
 #define USERSTACK    1     // user stack pages
 #define NVMA         16
 ```
 
-Then, define the `vma` structure itself in `kernel/proc.h`:
+Next, define `struct vma` in `kernel/proc.h`:
 
-```h
+```c
 // vma state
 struct vma {
   int valid; // this vma is be using or not
@@ -49,9 +51,9 @@ struct vma {
 };
 ```
 
-Then add the `vma` structure array to the process and attach `vma` to `struct proc`:
+Then add the `vma` array to `struct proc`:
 
-```h
+```c
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -83,14 +85,14 @@ struct proc {
 };
 ```
 
-The newly added `mmapend` in `struct proc` records the available allocation address. The memory space starting from this position is available.
+The new `mmapend` field in `struct proc` records the current boundary for `mmap` allocations, marking where free virtual address space for new mappings begins.
 
-> `proc.h` uses `size_t`/`off_t`, but does not include the header files defining them.
-> We need to include the header at the beginning - `#include "defs.h"`.
+> `kernel/proc.h` uses `size_t` and `off_t` without including the header that defines them.
+> Add `#include "defs.h"` at the top of the file.
 
-### Initialization and Cleanup in `allocproc` / `freeproc`
+### Initialization and cleanup in `allocproc` and `freeproc`
 
-With the data structures in place, we also need to initialize and clean up these new fields where processes are created and destroyed. This corresponds to `allocproc` and `freeproc` in `kernel/proc.c`.
+With the data structures defined, we need to initialize and clear these fields on process creation and teardown in `allocproc` and `freeproc` (`kernel/proc.c`).
 
 ```c
 static struct proc*
@@ -169,13 +171,13 @@ freeproc(struct proc *p)
 }
 ```
 
-There are two new additions in `allocproc`: first, `p->mmapend` is initialized to `TRAPFRAME` as the starting position for this process's `mmap` area; second, the `vmas` array is reset at the end of the function to ensure that the `vma` slots in each newly allocated process are in a clean state. `freeproc` similarly handles resetting.
+Two additions in `allocproc`: initialize `p->mmapend` to `TRAPFRAME` as the starting boundary for the process's `mmap` region, and zero out the `vmas` array at the end so every newly allocated process starts with clean VMA slots. `freeproc` resets both fields on teardown.
 
 ### `sys_mmap`
 
-Now we can officially implement the function logic. I moved `sys_mmap`/`sys_munmap` from `kernel/sysproc.c` to `kernel/sysfile.c`. There are two reasons for this: first, this part is more closely related to files; second, `argfd()` is declared as `static` in `kernel/sysfile.c`, making it visible only within that file. Since `sys_mmap` needs to get a `struct file *` through the user-passed `fd` (i.e., it needs to reuse `argfd`), it must be placed in the same compilation unit (otherwise it will cause a linkage error).
+Now we can implement `sys_mmap`. I moved `sys_mmap` and `sys_munmap` from `kernel/sysproc.c` to `kernel/sysfile.c` for two reasons: first, memory-mapped I/O is closely tied to the file subsystem; second, `argfd()` is declared `static` in `kernel/sysfile.c`, making it visible only within that translation unit. Since `sys_mmap` needs `argfd()` to resolve the user-supplied `fd` into a `struct file *`, putting it in the same file avoids a link error.
 
-The implementation is as follows: (read user input and find a suitable slot in the process to record it)
+The implementation reads the user arguments and records the mapping in the first free VMA slot:
 
 ```c
 uint64
@@ -232,16 +234,15 @@ sys_munmap(void)
 }
 ```
 
-If you check my code, you'll find that my initial implementation was to allocate `mmap` addresses starting from `PGROUNDUP(p->sz)` and advance `p->sz`.
-However, doing this exposed a bug in the "test munmap prevents access" test: after a child process unmaps (`munmap`) one page and accesses the same address again, since `munmap` did not rollback `p->sz`, this address was still less than `p->sz`. This caused `vmfault` to misidentify it as a valid heap lazy allocation and allocate a page out of thin air, returning success instead of the expected "illegal access, kill process."
+If you look back at my code, my initial implementation allocated `mmap` addresses starting from `PGROUNDUP(p->sz)` and bumped `p->sz` upward. That exposed a bug in `test munmap prevents access`: after a child unmaps a page and tries to access the same address again, `p->sz` hasn't been rolled back, so the faulting address is still below `p->sz`. As a result, `vmfault` mistakes it for a valid lazy heap allocation and maps a fresh zeroed page instead of rejecting the illegal access and killing the process.
 
-The final chosen approach is to have `mmap` use an address range completely independent of `p->sz` (using `PGROUNDUP` to cut downwards from the top of `TRAPFRAME`). This physically isolates the heap and the `mmap` areas. Thus, re-accessing after `munmap` will no longer be misidentified as heap access, entirely avoiding this issue.
+In the final design, `mmap` carves out its own address range completely independent of `p->sz`, growing downward from `TRAPFRAME` in `PGROUNDUP`-aligned chunks. Cleanly separating the heap and `mmap` regions ensures that re-accessing an unmapped address can never be mistaken for a heap fault.
 
 ### `vmfault`
 
-Similar to the previous lab, actual allocation happens after the first access to this memory triggers a page fault (lazy loading).
+Just like in earlier labs, actual allocation happens lazily on the first access to a mapped page when a page fault fires.
 
-The original lab code already identifies and handles page faults caused by `mmap` in `usertrap`. Below is the decision entry point:
+The existing `usertrap` code already intercepts load and store page faults and dispatches them to `vmfault`:
 
 ```c
 } else if((r_scause() == 15 || r_scause() == 13) &&
@@ -250,7 +251,7 @@ The original lab code already identifies and handles page faults caused by `mmap
 } else {
 ```
 
-The actual processing logic will be in `vmfault(pagetable_t pagetable, uint64 va, int read)`. We go to `kernel/vm.c` to modify it:
+The actual fault-handling logic lives in `vmfault(pagetable_t pagetable, uint64 va, int read)` inside `kernel/vm.c`:
 
 ```c
 // allocate and map user memory if process is referencing a page
@@ -328,16 +329,16 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
 }
 ```
 
-This line was added in `vmfault`: `if(va >= TRAPFRAME) return 0;`
+Notice the guard `if(va >= TRAPFRAME) return 0;` added near the top of `vmfault`.
 
-Because the test cases intentionally test illegal addresses exceeding `MAXVA`, without this boundary check, the address would be passed directly to `ismapped()` → `walk()`, and `walk()` will directly `panic` on addresses exceeding `MAXVA`. Since this cuts downward from the top of the `TRAPFRAME`, it's not entirely equivalent to the original "check `va >= p->sz`" position (which would block valid high-address `mmap` accesses).
+The test suite deliberately faults on invalid addresses beyond `MAXVA`. Without this bounds check, that address would flow straight into `ismapped()` → `walk()`, causing `walk()` to `panic` on an address above `MAXVA`. Because our `mmap` region grows downward from `TRAPFRAME`, we can't rely on the original `va >= p->sz` check upfront either—doing so would reject valid high-address `mmap` faults.
 
-> Because `p->vmas[i].file->ip` is used in `vmfault`, but `vm.c` does not have `#include "file.h"`.
-> `PROT_READ`/`PROT_WRITE` undeclared: requires `#include "fcntl.h"`.
+> `vmfault` dereferences `p->vmas[i].file->ip`, so `kernel/vm.c` needs `#include "file.h"`.
+> Similarly, `PROT_READ` and `PROT_WRITE` require `#include "fcntl.h"`.
+>
+> Pay close attention to the header includes in `kernel/vm.c`.
 
-> Therefore, pay special attention to package imports here in vm.
-
-I added these includes at the beginning of the file (and the order must not be scrambled):
+I added the following headers at the top of `kernel/vm.c` (include order matters here as well):
 
 ```c
 #include "defs.h"
@@ -348,7 +349,7 @@ I added these includes at the beginning of the file (and the order must not be s
 
 ### `sys_munmap`
 
-Next, we can add the memory unmap logic:
+Next, implement the unmapping and write-back logic:
 
 ```c
 uint64
@@ -429,13 +430,13 @@ vmaunmap(struct proc* p, struct vma* vma, uint64 addr, uint64 len)
 }
 ```
 
-`vmaunmap` (writing back to the file) should use `ip->size` instead of `vma->len`. `vma->len` is the mapping length declared by `mmap`, whereas `ip->size` is the actual size of the file, and the two are often inconsistent (e.g., `mmap(..., PGSIZE*3, ...)` mapping a file with only 1.5 pages of content). If `vma->len` is used to determine "whether it is the last page," it will cause `writei` to write invalid bytes back.
+When writing modified pages back to disk in `vmaunmap`, clamp the write length using `ip->size` rather than `vma->len`. `vma->len` is the requested mapping size passed to `mmap`, whereas `ip->size` is the actual file size, and the two often differ (for example, `mmap(..., PGSIZE*3, ...)` on a file that is only 1.5 pages long). Using `vma->len` to determine the tail page size would cause `writei` to write invalid bytes past the end of the file.
 
-> "dirty read #2" in "test mmap dirty" specifically tests this.
+> `dirty read #2` in `test mmap dirty` specifically tests this case.
 
-### `exit` and Writing to Real Files
+### `exit` and file write-back
 
-First, update the `kernel/defs.h` file, as the related data structures and methods will be needed later:
+First, expose `vmaunmap` in `kernel/defs.h` so `kernel/proc.c` can call it:
 
 ```c
 // add vma handle function
@@ -444,10 +445,10 @@ struct vma;
 void vmaunmap(struct proc *p, struct vma *vma, uint64 addr, uint64 len);
 ```
 
-> Note: You cannot directly `#include "proc.h"` here, as it will cause circular header file inclusion.
-> Changing it to just a forward declaration `struct proc;` / `struct vma;` (since the function declaration only uses pointer types and doesn't need the complete definition) solves the problem.
+> Note: do not `#include "proc.h"` directly here, as that creates a circular header dependency.
+> Forward-declaring `struct proc;` and `struct vma;` avoids the cycle since the prototype only takes pointers and does not need the full struct definitions.
 
-Modify `exit` so that when a process exits, it writes `MAP_SHARED` mappings back to the file.
+Next, update `exit` (`kexit`) so that when a process exits, it writes its `MAP_SHARED` mappings back to disk and tears down all active VMAs:
 
 ```c
 // Exit the current process.  Does not return.
@@ -506,9 +507,9 @@ kexit(int status)
 }
 ```
 
-### Final Step: Updating `fork`
+### Final step: updating `fork`
 
-Modify `fork` so that the child process inherits the parent process's mappings.
+Update `fork` (`kfork`) so the child inherits the parent's mappings:
 
 ```c
 // Create a new process, copying the parent.
@@ -573,13 +574,12 @@ kfork(void)
 }
 ```
 
-## Lab 9 Comprehensive Test
+## Lab 9 full test
 
-After completing all exercises, run the following command to perform a complete test of Lab 9 to verify the correctness of each implemented function:
+After finishing all parts, run the full Lab 9 grading suite to verify correctness:
 
 ```sh
 ./grade-lab-mmap
 ```
 
 ![2026-07-19 20.52.21](./2026-07-19%2020.52.21.png)
----

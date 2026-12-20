@@ -1,18 +1,20 @@
-# Lab 7 Report (AI)
+# Lab 7 Report
 
-**Brief Objective:** Refactor the memory allocator to reduce lock contention (per-core free list for `kalloc`/`kfree` + stealing), and implement a writer-preference read-write spinlock in xv6.
+[English](./lab7-xv6-locks-solution.md) · [中文](./lab7-xv6-locks-solution-zh.md)
 
-**Lab Difficulty:** `memory allocator` (hard) · `read-write lock` (moderate/hard)
+**Overview:** Redesign the memory allocator to reduce lock contention (per-CPU free lists with stealing for `kalloc`/`kfree`), and implement a writer-priority read-write spinlock in xv6.
 
-We have arrived at a classic chapter: locks. This is a core component of operating systems, and the truly interesting and hardcore part begins here.
+**Difficulty:** `memory allocator` (hard) · `read-write lock` (moderate/hard)
 
-## memory allocator (hard)
+Now we get to a classic core topic in operating systems: locks. This is where the really interesting, hardcore part begins.
 
-The original memory allocator in xv6 uses a single global lock to protect a global free list, `kmem.freelist`. When multiple cores call `kalloc`/`kfree` concurrently, all cores compete for this single lock, making lock contention a performance bottleneck. This requires a redesign.
+## Memory Allocator (hard)
 
-The idea is to replace the "single global list + single lock" design with a "per-CPU free list + per-CPU lock" design. When different cores operate on their own lists, they do not block each other, allowing tasks to be distributed across CPUs and executed concurrently.
+xv6's original memory allocator guards a single global free list (`kmem.freelist`) with one global lock. When multiple cores call `kalloc`/`kfree` concurrently, they all compete for that same lock, turning contention into a performance bottleneck that needs a redesign.
 
-With this in mind, we can begin the modification. We change the global lock to an array with a size equal to the number of CPUs (using the global constant `NCPU`). During initialization, we initialize each lock in the array one by one:
+The idea is to split the single global list and lock into per-CPU free lists, each with its own lock. Cores operating on their own lists no longer block one another, letting allocation work genuinely spread across CPUs and run in parallel.
+
+To implement this, turn `kmem` from a single global struct into an array of size `NCPU` (the CPU count constant), and initialize each core's lock one by one:
 
 ```c
 struct {
@@ -32,7 +34,7 @@ kinit()
 }
 ```
 
-Correspondingly, we also modify the release logic to support the array structure. We free memory to the free list of the current CPU.
+Next, update `kfree` to work with the per-CPU array, returning freed pages to the current CPU's free list:
 
 ```c
 void
@@ -59,7 +61,7 @@ kfree(void *pa)
 }
 ```
 
-Note how we get the CPU ID here: `cpuid()` is only safe to call when interrupts are disabled, so we need to wrap it with `push_off()`/`pop_off()`:
+Note how the CPU ID is retrieved: `cpuid()` is only safe to call with interrupts disabled, so wrap it with `push_off()` and `pop_off()`:
 
 ```c
 push_off();
@@ -67,11 +69,11 @@ int id = cpuid();
 pop_off();
 ```
 
-Next is the challenging part of memory allocation: how to allocate free memory across different CPUs.
+Now comes the tricky part of memory allocation: how to supply free pages across CPUs.
 
-The solution is straightforward. The system does not allocate memory in advance, because `freerange` is only called once for the booting core in `kinit`. Thus, all initial free pages are attached to CPU 0's free list. This is a deliberate design; the free lists of other cores are initially empty and must "steal" memory to populate themselves. Then, whenever a new task arrives, it first checks its corresponding CPU ID and looks for free pages in its own list. If it has none, it iterates through other CPUs to find the first one with free memory and "steals" its entire free list (for simplicity, we choose to steal the entire list at once rather than just one page).
+The solution is straightforward: do not partition memory ahead of time. Because `kinit` calls `freerange` only once on the boot core, all initial free pages end up on CPU 0's free list. This is intentional: the other cores start with empty lists and replenish them by stealing. Whenever an allocation request arrives, the caller looks up its CPU ID and checks its own free list first. If it is empty, it scans the other CPUs, finds the first one with free pages, and steals its entire free list (for simplicity, we steal the whole list at once rather than a single page).
 
-> kalloc: If you don't have any, "steal" some memory from neighboring CPUs.
+> `kalloc`: if a CPU has no free pages of its own, steal some from a neighboring CPU.
 
 ```c
 void *
@@ -123,7 +125,7 @@ kalloc(void)
 }
 ```
 
-Similarly, we need to wrap the CPU ID retrieval with `push_off()`/`pop_off()` as before:
+As before, wrap `cpuid()` in `push_off()`/`pop_off()` when reading the current CPU ID:
 
 ```c
 push_off();
@@ -131,27 +133,27 @@ int id = cpuid();
 pop_off();
 ```
 
-Throughout this process, at most one `kmem` lock is held at any given time (we never hold two simultaneously), so there is no risk of deadlock.
+At any point during allocation, a core holds at most one `kmem` lock (never two at once), so there is no risk of deadlock.
 
-At this point, the `memory allocator` part is complete. Following the instructions, running `kalloctest/usertests sbrkmuch` in the xv6 system yields results similar to the image below, indicating a successful implementation.
+That completes the `memory allocator` part. Following the lab instructions, run `kalloctest` and `usertests sbrkmuch` in xv6; output like the screenshots below confirms everything works:
 
 ![2026-07-17 23.44.39](./2026-07-17%2023.44.39.png)
 
 ![2026-07-17 23.44.49](./2026-07-17%2023.44.49.png)
 
-Finally, check `usertests` again to see if any original functionality was affected:
+Finally, run `usertests` to make sure existing functionality wasn't broken:
 
 ![2026-07-17 23.46.41](./2026-07-17%2023.46.41.png)
 
-## read-write lock (moderate/hard)
+## Read-Write Lock (moderate/hard)
 
-To implement a read-write lock (modifying `initrwlock`, `read_acquire`, `read_release`, `write_acquire`, and `write_release`), the requirements are:
+Next, implement a read-write spinlock (by updating `initrwlock`, `read_acquire`, `read_release`, `write_acquire`, and `write_release`) with three requirements:
 
-- Multiple readers can hold the lock simultaneously.
-- Writers have exclusive access (when there is a writer, there can be no other readers/writers).
-- Writers cannot be starved: once a writer is waiting, any subsequent readers must line up behind it and cannot continuously preempt it.
+- Multiple readers can hold the lock at the same time.
+- Writers get exclusive access (no other readers or writers can hold the lock while a writer does).
+- No writer starvation: once a writer is waiting, newly arriving readers must wait behind it instead of cutting ahead and starving it indefinitely.
 
-First, add three fields to `rwspinlock`: the number of readers, whether a writer is writing, and how many writers are queuing up:
+First, add three fields to `struct rwspinlock`: the active reader count, whether a writer currently holds the lock, and the number of waiting writers:
 
 ```c
 struct rwspinlock {
@@ -163,7 +165,7 @@ struct rwspinlock {
 };
 ```
 
-Then comes the simple initialization, setting everything to 0:
+Next, initialize `rwspinlock` by simply setting all three fields to 0:
 
 ```c
 void
@@ -177,9 +179,10 @@ initrwlock(struct rwspinlock *rwlk)
 }
 ```
 
-Next, let's look at requesting a read lock. We wrap the check in a `while` loop. A reader can only enter if there are no writers waiting and no writer is currently writing. If so, we increment the reader count; otherwise, it continues to wait.
+To acquire a read lock, wrap the check in a `while` loop. A reader can enter only when no writer is waiting and no writer is active. If so, increment `readers` and break out; otherwise, release the inner lock and keep waiting:
 
 ```c
+static void
 read_acquire_inner(struct rwspinlock *rwlk)
 {
   while(true) {
@@ -195,7 +198,7 @@ read_acquire_inner(struct rwspinlock *rwlk)
 }
 ```
 
-Releasing the read lock is simple: just decrement the reader count by 1, using the underlying lock to ensure atomicity throughout:
+Releasing a read lock is simple: decrement `readers` while holding the underlying spinlock to keep the update atomic:
 
 ```c
 static void
@@ -207,9 +210,9 @@ read_release_inner(struct rwspinlock *rwlk)
 }
 ```
 
-Requesting a write lock requires a bit more thought. First, it needs to "queue up" to block subsequent readers, and then wait for existing readers to finish.
+Acquiring a write lock takes a bit more thought: a writer first needs to get in line to block incoming readers, then wait for existing readers to finish.
 
-Key logic: When a writer arrives, it first adds itself to the waiting queue (`waiting++`). This step immediately blocks any readers trying to cut in line. Then, it only truly acquires the write lock when "no one is writing and no readers are reading":
+The key idea is that as soon as a writer arrives, it adds itself to the wait count (`waiting++`), immediately blocking newly arriving readers from cutting ahead. It then waits until no writer is active and no readers remain before actually taking the write lock:
 
 ```c
 static void
@@ -233,9 +236,9 @@ write_acquire_inner(struct rwspinlock *rwlk)
 }
 ```
 
-The separation of `waiting++` and the actual check for writing is crucial for preventing starvation. As long as a writer has "checked in," `waiting > 0` becomes true, preventing new readers from entering, even if the writer itself still has to wait for existing readers to finish.
+Separating `waiting++` from the write-readiness check is what prevents starvation: as soon as a writer announces itself, `waiting > 0` blocks any new readers from entering, even while that writer is still waiting for existing readers to finish.
 
-Releasing the write lock is as simple as updating the writing state to indicate that no one is writing.
+To release a write lock, simply clear the `writing` flag back to `0`:
 
 ```c
 static void
@@ -247,15 +250,15 @@ write_release_inner(struct rwspinlock *rwlk)
 }
 ```
 
-Once completed, test your rwspinlock implementation by running `rwlktest`. You should see output similar to the following:
+Once that is in place, run `rwlktest` to verify the `rwspinlock` implementation. You should see output like this:
 
 ![2026-07-18 00.42.05](./2026-07-18%2000.42.05.png)
 
-## Lab 7 Overall Testing
+## Lab 7 Full Test
 
-After completing all exercises, execute the following command to run a full test on Lab 7, verifying the correctness of each implementation:
+After completing all exercises, run the full Lab 7 grading suite to verify correctness:
 
-```sh
+```bash
 ./grade-lab-locks
 ```
 

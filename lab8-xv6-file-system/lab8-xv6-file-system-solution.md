@@ -1,18 +1,20 @@
-# Lab 8 Report (AI)
+# Lab 8 Report
 
-**Objective Summary:** Add doubly-indirect block support to the xv6 file system to implement large files, and implement symbolic links (`symlink`) as well as the follow/no-follow semantics of `open()`.
+[English](./lab8-xv6-file-system-solution.md) · [中文](./lab8-xv6-file-system-solution-zh.md)
 
-**Experiment Difficulty:** `large files` (hard) · `symbolic links` (moderate)
+**Overview:** Extend the xv6 file system with doubly-indirect blocks for large files, and implement symbolic links (`symlink`) along with `open()` follow/no-follow semantics.
 
-## large files (moderate)
+**Difficulty:** `large files` (hard) · `symbolic links` (moderate)
 
-This part requires adding large file support to xv6. The current structure is: an inode has 12 direct block numbers, plus 1 singly-indirect block number. A singly-indirect block can further point to 256 block numbers, so currently it supports a total of 12+256=268 blocks.
+## Large Files (hard)
 
-The task requires modifying the original 12 direct blocks to 11, and changing the freed up one to a doubly-indirect block: it points to 256 singly-indirect blocks, and each singly-indirect block further points to 256 blocks (two levels of indirection). Calculated this way, the overall maximum supported size becomes 11 + 256 + 256*256 = 65803 blocks.
+This part adds large-file support to xv6. Currently, each inode holds 12 direct block numbers and 1 singly-indirect block number. Because a singly-indirect block points to 256 block numbers, a file can span at most `12 + 256 = 268` blocks.
 
-Let's look at the specific implementation below. According to the experiment hints, the first thing to modify is the part defining the number of inode blocks in `kernel/fs.h`. For convenience of later use, a macro is added here to directly calculate the maximum supported size; at the same time, don't forget to synchronously modify the `dinode` structure, because its `addrs[]` array size depends on `NDIRECT`.
+The goal is to reduce the direct blocks from 12 to 11 and repurpose the freed slot as a doubly-indirect block: it points to 256 singly-indirect blocks, each of which points to 256 data blocks (two levels of indirection). That raises the maximum file size to `11 + 256 + 256*256 = 65803` blocks.
 
-```h
+Following the lab hints, start by updating the inode block-count definitions in `kernel/fs.h`. To keep the math clean, add `NDOUBLYINDIRECT` so `MAXFILE` directly computes the new maximum file size, and update `struct dinode` alongside it, since its `addrs[]` array size depends on `NDIRECT`:
+
+```c
 #define NDIRECT 11
 #define NINDIRECT (BSIZE / sizeof(uint)) // 1024/4 = 256
 #define NDOUBLYINDIRECT (NINDIRECT * NINDIRECT) // 256*256 = 65536
@@ -29,7 +31,7 @@ struct dinode {
 };
 ```
 
-Next is the `bmap()` function in `kernel/fs.c`, which is responsible for translating the "logical block number" within a file into the actual physical block number on the disk. This is the core modification target of this experiment.
+Next is `bmap()` in `kernel/fs.c`, which maps a file's logical block number to its disk block number—the core function to update in this exercise:
 
 ```c
 static uint
@@ -118,9 +120,9 @@ bmap(struct inode *ip, uint bn)
 }
 ```
 
-The overall logic is consistent with the original logic for direct blocks and singly-indirect blocks: first determine which range this logical block number falls into. If it exceeds the range of direct blocks and singly-indirect blocks (i.e., outside of 11 + 256), it indicates that it falls within the newly added doubly-indirect block. In this case, use integer division to get which singly-indirect block it belongs to, and then use the remainder to get its specific location within this singly-indirect block. Because it has to pass through two levels of indirect blocks, `bread()` is required twice here. The corresponding failure handling and `brelse()` release logic should remain consistent with the original code for direct/singly-indirect blocks.
+This follows the same pattern as the existing direct and singly-indirect branches: first determine which range the logical block number falls into. If it lies beyond the direct and singly-indirect blocks (past `11 + 256`), it maps through the new doubly-indirect block. Integer division (`bn / NINDIRECT`) selects the singly-indirect block, and the remainder (`bn % NINDIRECT`) gives the entry index within that block. Walking two levels of indirection requires two `bread()` calls, with error handling and `brelse()` cleanup matching the existing direct and singly-indirect paths.
 
-Don't forget `itrunc`. `bmap` is only responsible for "allocation"; when a file is deleted or truncated, `itrunc` is responsible for "release". The lab hint specifically emphasizes this point: **`itrunc` must be able to free all blocks, including the doubly-indirect block**, otherwise disk block leaks will occur when running `usertests` (blocks are allocated but never returned, eventually filling up the entire file system). On top of the original two layers (direct + one layer of indirect), a new section needs to be added to free each singly-indirect block pointed to by the doubly-indirect block, along with the data blocks they respectively point to:
+Don't forget `itrunc()`. While `bmap()` handles block allocation, `itrunc()` handles freeing blocks when a file is deleted or truncated. The lab hints specifically call this out: **`itrunc()` must free all blocks, including the doubly-indirect block**, or `usertests` will leak disk blocks (allocating them without ever reclaiming them until the file system fills up). Alongside the existing direct and singly-indirect cleanup, add a third pass to free every singly-indirect block referenced by the doubly-indirect block along with all of its data blocks:
 
 ```c
 // Truncate inode (discard contents).
@@ -179,17 +181,17 @@ itrunc(struct inode *ip)
 }
 ```
 
-> Freeing the doubly-indirect block: first individually free the data blocks inside the singly-indirect blocks it points to, then free the singly-indirect blocks themselves, and finally free the doubly-indirect block itself.
+> Freeing the doubly-indirect block: first free the data blocks inside each singly-indirect block, then free the singly-indirect blocks themselves, and finally free the doubly-indirect block itself.
 
-After finishing, test your bigfile implementation by running `bigfile`. You should see output similar to the following:
+Once that is in place, run `bigfile` to verify large-file support. You should see output similar to the following:
 
 ![2026-07-18 17.36.08](./2026-07-18%2017.36.08.png)
 
-## Symbolic links
+## Symbolic Links (moderate)
 
-The second part of the experiment requires adding a new file type, the symbolic link, to xv6. The symbolic link itself does not store actual data; it points to another target file. When a user opens a symbolic link, the kernel will look up this target path and then truly open the target file. Symbolic links allow creation even when the target file does not yet exist—only when it is actually opened, if the target still does not exist, will the kernel return an error.
+The second part adds symbolic links as a new file type in xv6. Rather than storing normal file data, a symbolic link points to another target path; when opened, the kernel resolves that target path and opens the underlying file instead. A symbolic link can be created even if its target does not yet exist—the kernel only returns an error if the target is still missing when the link is actually opened.
 
-First, add this new file type to `kernel/stat.h`:
+First, define the new file type in `kernel/stat.h`:
 
 ```c
 #define T_DIR     1   // Directory
@@ -198,7 +200,7 @@ First, add this new file type to `kernel/stat.h`:
 #define T_SYMLINK 4   // Symbolic links
 ```
 
-Then go to `kernel/syscall.h` and `kernel/syscall.c` to define this function and arrange the corresponding system call. This process is exactly the same as adding a system call before (lab2).
+Next, wire up the `symlink` system call in `kernel/syscall.h` and `kernel/syscall.c`, following the same steps as in Lab 2.
 
 In `kernel/syscall.h`:
 
@@ -230,7 +232,7 @@ extern uint64 sys_symlink(void);
 };
 ```
 
-Finally, export it for user mode use, by configuring `user/user.h` and `user/usys.pl`:
+Then expose the system call to user space in `user/user.h` and `user/usys.pl`:
 
 ```c
 int getpid(void);
@@ -241,6 +243,7 @@ int symlink(char *target, char *path);
 ```
 
 And in `user/usys.pl`:
+
 ```pl
 entry("dup");
 entry("getpid");
@@ -250,9 +253,9 @@ entry("uptime");
 entry("symlink");
 ```
 
-Up to here, the "skeleton" of the `symlink` system call is built. Next, go to `kernel/sysfile.c` to implement the actual logic.
+With the syscall scaffolding in place, implement the actual logic in `kernel/sysfile.c`.
 
-`symlink(char *target, char *path)` has two string arguments. Use `argstr` to retrieve `target` and `path` respectively:
+`symlink(char *target, char *path)` takes two string arguments, which we fetch via `argstr()`:
 
 ```c
 uint64
@@ -286,21 +289,20 @@ sys_symlink(void)
 }
 ```
 
-The overall logic is not complicated: first retrieve the two strings `target` and `path` passed by the user, use `create()` to create a new inode of type `T_SYMLINK` at `path`, and then use `writei()` to write the `target` string (including the trailing `\0`) into the data block of this inode. Finally, don't forget to use `iunlockput` to release this inode. The entire operation also needs to be wrapped with `begin_op()`/`end_op()` to ensure it is a complete log transaction.
+The implementation is straightforward: copy the user-supplied `target` and `path` strings, create a new `T_SYMLINK` inode at `path` with `create()`, and write `target` (including its null terminator `\0`) into the inode's data block with `writei()`. Release the inode with `iunlockput()` at the end, and wrap the entire operation in `begin_op()` / `end_op()` so it executes as a single file-system transaction.
 
-### Modifying open
+### Modifying `open`
 
-After finishing the logic for creating symbolic link files, the next step is to modify the logic of `open()`, so that when it encounters a symbolic link, it no longer directly opens the link file itself, but "jumps" to the target it points to, and then opens the target file.
+With symlink creation done, the next step is updating `open()` so that when it encounters a symbolic link, it follows the link to its target path and opens the target file instead of the link itself.
 
-The implementation `sys_open` corresponding to `open` is also in the same file. Before making changes, you need to first think about a special case: what happens if a symbolic link a points to b, and b points back to a? The answer is—falling into an infinite loop!
+`sys_open()` lives in the same file (`kernel/sysfile.c`). Before modifying it, consider an edge case: what happens if symlink `a` points to `b` and `b` points back to `a`? Opening `a` would get stuck in an infinite loop.
 
-The experiment's hint also specifically mentions this point: the system needs a counter (called `depth` here) to record how many symbolic link jumps have been made. Once a certain upper limit is exceeded (the problem suggests 10 times is enough to identify a loop), it directly returns an error, thereby breaking this potential infinite loop.
+The lab hints note this as well: track how many symlinks have been followed with a counter (`depth` here), and return an error once it exceeds a limit (the lab suggests 10 as enough to detect cycles), breaking any potential loop.
 
-Two key functions will be used here:
+Two helper functions do the heavy lifting here:
 
-- `namei(path)`: Performs a complete path resolution based on the path name, searching level by level from the root directory (or current directory), and returns the corresponding inode (unlocked). Equivalent to translating the "file name" into an "inode".
-- `readi(ip, user_dst, dst, off, n)`: Reads `n` bytes from the file content corresponding to `ip`, starting from the offset `off`, and writes to `dst`. `user_dst` is used to distinguish whether `dst` is a user-space address or a kernel-space address—pass 0 here because `target` is an array on the kernel stack.
-
+- `namei(path)`: Resolves a pathname component by component starting from the root (or current working) directory and returns the corresponding inode (unlocked)—effectively translating a filename into an inode.
+- `readi(ip, user_dst, dst, off, n)`: Reads `n` bytes from the inode `ip` starting at byte offset `off` into `dst`. The `user_dst` flag indicates whether `dst` is a user-space or kernel-space address; pass `0` here because `target` is a buffer on the kernel stack.
 
 ```c
 uint64
@@ -405,11 +407,11 @@ sys_open(void)
 }
 ```
 
-Here, a `while(ip->type == T_SYMLINK && !(omode & O_NOFOLLOW))` loop is used to handle continuous jumps, and simultaneously check whether the flag passed by the user contains `O_NOFOLLOW`—if it does, it directly opens the symbolic link itself and no longer follows the target; if not, it continuously uses `readi()` within the loop to read the target path of the next jump, and then uses `namei()` to point `ip` to the inode corresponding to this target, until a non-symbolic link file is encountered or the jump count upper limit is reached.
+The `while(ip->type == T_SYMLINK && !(omode & O_NOFOLLOW))` loop handles chained symlinks while respecting `O_NOFOLLOW`. If the caller passes `O_NOFOLLOW`, the loop is skipped and `open()` opens the symlink itself. Otherwise, each iteration reads the next target path via `readi()` and resolves it to the next inode via `namei()`, stopping once it reaches a non-symlink file or exceeds the depth limit.
 
-We are almost done here, with only the last step remaining—defining the `O_NOFOLLOW` flag mentioned in the problem. Add it to `kernel/fcntl.h`:
+Nearly done—we just need to define the `O_NOFOLLOW` flag in `kernel/fcntl.h`:
 
-```h
+```c
 #define O_RDONLY  0x000
 #define O_WRONLY  0x001
 #define O_RDWR    0x002
@@ -418,9 +420,9 @@ We are almost done here, with only the last step remaining—defining the `O_NOF
 #define O_NOFOLLOW 0x800
 ```
 
-The last step is to add the test programs in the Makefile, and then you can compile and run the tests:
+The last step is adding the test programs to `Makefile`, after which we can compile and run the tests:
 
-```c
+```makefile
 ifeq ($(LAB),fs)
 UPROGS += \
 	$U/_bigfile\
@@ -428,13 +430,13 @@ UPROGS += \
 endif
 ```
 
-After finishing, test your Symbolic links implementation by running `symlinktest`. You should see output similar to the following:
+Run `symlinktest` to verify the symbolic link implementation. You should see output similar to the following:
 
 ![2026-07-18 21.17.20](./2026-07-18%2021.17.20.png)
 
-## Lab 8 Comprehensive Test
+## Lab 8 Full Test
 
-After completing all exercises, execute the following command to run a complete test on Lab 8 to verify the correctness of all functional implementations:
+After completing both parts, run the full Lab 8 grading script to verify correctness:
 
 ```sh
 ./grade-lab-fs

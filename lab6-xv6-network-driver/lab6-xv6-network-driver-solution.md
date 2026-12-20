@@ -1,27 +1,25 @@
-# Lab 6 Report (AI)
+# Lab 6 Report
 
-**Summary:** Implement the E1000 transmit and receive driver paths, and complete the xv6 network stack UDP receive path (`ip_rx`, `sys_recv`, `sys_bind`).
+[English](./lab6-xv6-network-driver-solution.md) · [中文](./lab6-xv6-network-driver-solution-zh.md)
 
-**Difficulty:** `Part One: NIC` · `Part Two: UDP Receive`
+**Overview:** Implement the E1000 TX/RX driver paths and complete the UDP receive path (`ip_rx`, `sys_recv`, `sys_bind`) in xv6's network stack.
 
-The networking chapter is relatively self-contained and feels quite different from the earlier OS labs. There are many conventions and implementation details specific to networking, and it has little to do with memory management or page tables. Prior experience from earlier labs won't be as directly applicable here, but the lab is still well worth working through.
+**Difficulty:** `part one: nic` · `part two: udp receive`
 
----
+The networking chapter is fairly self-contained and feels quite different from the earlier OS labs: networking comes with many established conventions and implementation details, and it has little to do with memory management or page tables. Experience and intuition built up in previous labs don't carry over as much here, though this lab is still well worth completing.
 
 ## Part One: NIC
 
-This part requires implementing two functions in `kernel/e1000.c`: `e1000_transmit()` and `e1000_recv()`. When `net.c` calls `e1000_transmit()`, it passes in a buffer already allocated via `kalloc()` containing the data to be sent. `e1000_recv()`, on the other hand, is responsible for writing received packets directly into memory buffers, managed through a receive ring (RX ring).
+This part requires implementing two functions in `kernel/e1000.c`: `e1000_transmit()` and `e1000_recv()`. When `net.c` calls `e1000_transmit()`, it passes a buffer already allocated via `kalloc()` containing the data to send. On the receive side, `e1000_recv()` handles incoming packets written directly into memory buffers managed through a receive ring (RX ring).
 
-### Implementing `e1000_transmit()`
-
-Start by understanding two key fields: `TDT` and `DD`.
+Start with `e1000_transmit()`. First, understand two key markers: `TDT` and `DD`.
 
 ```c
 regs[E1000_TDLEN] = sizeof(tx_ring);
 regs[E1000_TDH] = regs[E1000_TDT] = 0;
 ```
 
-Looking at `e1000_dev.h`, `E1000_TDT` (Transmit Descriptor Tail) points to the next available slot in the transmit ring. At initialization, `TDT` is set to 0, meaning the ring is completely empty and index 0 is ready for use.
+Looking at `e1000_dev.h`, `E1000_TDT` indicates the first available slot in the transmit ring where new data can be written. At initialization, `TDT` is set to 0, meaning we can start filling from index 0 right away (since the ring starts completely empty, index 0 is the first usable slot).
 
 ```c
 for (i = 0; i < TX_RING_SIZE; i++) {
@@ -30,19 +28,19 @@ for (i = 0; i < TX_RING_SIZE; i++) {
 }
 ```
 
-The `E1000_TXD_STAT_DD` bit in the `status` field is initialized to 1, indicating the slot is free and available for writing. A value of 0 means the slot is currently in use.
+In the `status` field, `E1000_TXD_STAT_DD` is initialized to 1, indicating that these slots are free and ready to accept new data. A value of 0 means the slot is currently in use.
 
-We also need a separate array to track the buffer pointer associated with each slot, so we can free the memory once the previous transmission completes:
+We also need a separate array of the same size as `tx_ring` to track the buffer pointer attached to each slot, so we can free memory later (for example, locating and freeing the buffer from the previous completed transmission):
 
 ```c
 static char *tx_bufs[TX_RING_SIZE];
 ```
 
-Here's the overall logic before writing the code: given a packet to send, use `TDT` to find the next available slot; check `status` to confirm it's writable; if the ring is full, return an error; otherwise, fill in the packet, set `status` to 0 (marking the slot as occupied), update `TDT`, and advance the ring.
+Before coding, trace through the full flow: when a packet arrives to transmit, read `TDT` to find the first available slot in the ring and check its `status` bit to see if it is writable. If the ring is full, return an error. Otherwise, populate the descriptor, clear `status` to 0 to mark the slot as in use, and update `TDT`.
 
-One important note: the `cmd` field needs to be set with two flags — `E1000_TXD_CMD_EOP` marks this descriptor as the last one for the current packet, and `E1000_TXD_CMD_RS` tells the NIC to write the status back to the descriptor (i.e., set the DD bit again) once transmission completes.
+Note: we also need to set two flags in `cmd`: `E1000_TXD_CMD_EOP` marks this descriptor as the last one for the packet, and `E1000_TXD_CMD_RS` tells the NIC to write status back to the descriptor once transmission finishes (setting the `DD` bit back to 1).
 
-The complete `e1000_transmit` implementation:
+Here is the complete `e1000_transmit` implementation:
 
 ```c
 int
@@ -85,29 +83,29 @@ e1000_transmit(char *buf, int len)
 }
 ```
 
-With `e1000_transmit()` done, you can test it by opening two terminal windows: run `python3 nettest.py txone` in one, and `nettest txone` inside xv6 (via `make qemu`) in the other to send a packet.
+That completes `e1000_transmit()`. Following the lab instructions, open two terminals: run `python3 nettest.py txone` in one, and boot xv6 with `make qemu` in the other and run `nettest txone` to send a packet.
 
-Then run `tcpdump -XXnr packets.pcap` in a third window to inspect the captured traffic. A successful result looks like this:
+Then run `tcpdump -XXnr packets.pcap` in another terminal. Output like the following confirms the transmission succeeded:
 
 ![2026-07-12 16.42.41](./2026-07-12%2016.42.41.png)
 
-### Implementing `e1000_recv()`
+Next is `e1000_recv()`.
 
 ```c
 regs[E1000_RDT] = RX_RING_SIZE - 1;
 ```
 
-Notice that during initialization, `RDT` is set to `RX_RING_SIZE - 1` rather than 0. This means the first available receive slot is at index `(RDT + 1) % RX_RING_SIZE`. The lab hint calls this out explicitly:
+Looking at initialization, `RDT` is offset back by 1 (`RX_RING_SIZE - 1`), so we must add 1 modulo `RX_RING_SIZE` to get the first descriptor ready to read. The lab hint mentions this as well:
 
 > First ask the E1000 for the ring index at which the next waiting received packet (if any) is located, by fetching the E1000_RDT register and adding one modulo RX_RING_SIZE.
 
-Similarly, the `status` field is initialized to 0. A value of `status = 0` means the NIC has not yet written data to this buffer (not ready to read); once the DD bit is set (`E1000_RXD_STAT_DD`), the buffer contains a received packet and is ready to be processed.
+Likewise, `status` defaults to 0 at initialization: `status = 0` means the NIC has not written data into that buffer yet (so it is not readable), whereas `DD = 1` means a packet has been written and is ready to read.
 
-> The e1000 can deliver more than one packet per interrupt.
+> The e1000 can deliver more than one packet per interrupt
 
-Since a single interrupt may deliver multiple packets, the hint recommends using a `while` loop to keep processing until no more packets are available.
+As the hint notes, a single interrupt can deliver multiple packets, so we use a `while` loop to keep stepping through the ring until no new packets remain.
 
-The overall logic: start from `tail + 1` (the first slot where `status` is not yet set to DD, found by bitwise AND with `E1000_RXD_STAT_DD`). In the `while` loop, call `net_rx` for each received packet, allocate new memory with `kalloc` for the next packet, reset `status` to 0, update `RDT` and `tail` to advance one step around the ring.
+Putting the flow together: when `e1000_recv()` is called, start from `(RDT + 1) % RX_RING_SIZE`, checking `status` against `E1000_RXD_STAT_DD` with a bitwise AND (this slot was previously left at `status = 0` so the NIC could write incoming data into it). Inside the `while` loop, pass each received packet to `net_rx()`, allocate a fresh buffer with `kalloc()` for the descriptor (and clear its fields), reset `status` back to 0, and update `RDT` and `tail` to advance one step around the ring.
 
 ```c
 static void
@@ -144,30 +142,23 @@ e1000_recv(void)
 }
 ```
 
-To test the receive path, open two windows: run `make qemu` to start xv6 in one, and `python3 nettest.py rxone` in the other to send a packet to xv6. The system will print a message when the packet is received successfully:
+That wraps up the receive path. Following the lab instructions again, test it with two terminals: boot xv6 with `make qemu` in one, and run `python3 nettest.py rxone` in the other to send a packet to xv6. Once the packet arrives, xv6 automatically reports that reception succeeded:
 
 ![2026-07-12 16.42.27](./2026-07-12%2016.42.27.png)
 
 ![2026-07-12 16.42.48](./2026-07-12%2016.42.48.png)
 
-You can also confirm the captured traffic with `tcpdump -XXnr packets.pcap`:
+Then run `tcpdump -XXnr packets.pcap` in another terminal. Output like the following confirms reception worked as well:
 
 ![2026-07-12 16.42.41](./2026-07-12%2016.42.41.png)
 
----
-
 ## Part Two: UDP Receive
 
-This part adds UDP support to xv6's network stack.
+This part adds support for handling UDP packets.
 
-Three functions are involved: `ip_rx()`, `sys_recv()`, and `sys_bind()`.
-- `sys_bind` handles initialization and port binding.
-- `ip_rx` checks whether an incoming packet is UDP, verifies that its destination port matches a bound port, and enqueues the packet's payload.
-- `sys_recv` runs in user-process context, dequeues a packet placed there by `ip_rx`, and copies its data to user memory.
+Three main functions are involved: `ip_rx()`, `sys_recv()`, and `sys_bind()`. `sys_bind` initializes and binds a port; `ip_rx` checks whether an incoming packet is UDP and matches a bound port, then enqueues the data; `sys_recv` runs on the user-process side, dequeues packets placed by `ip_rx`, and copies them out to the current `proc`'s user memory.
 
-### Data Structures
-
-Following convention, start with the simplest part — initialization. We need an array to track which ports are bound and their current state, along with a queue to hold received packets and a count of how many are pending.
+As usual, start with the simplest piece: initialization. We maintain an array tracking which ports are bound and whether each slot is in use, along with a `queue` to hold incoming packets and a count of queued packets:
 
 ```c
 struct udp_pkt {
@@ -193,14 +184,11 @@ struct binding {
 };
 ```
 
-The `udp_pkt` struct is derived from the original UDP header struct, with two additional fields: `sip` (source IP address) and `payload` (the UDP payload — just the data portion, not the eth/ip/udp headers). Since the maximum payload size is bounded by a system constant, we use a fixed-size array. When processing a packet, we allocate new memory with `kalloc`, copy the payload in, and then free the original buffer.
+We also define a `udp_pkt` struct adapted from the existing `udp` struct with two extra fields: `sip` (source IP address) and `payload` (the UDP payload itself, excluding the Ethernet, IP, and UDP headers). Since the payload size has a fixed system upper bound, we store it directly in a fixed-size array; later we allocate a fresh buffer with `kalloc`, copy the data over, and free the original buffer.
 
-### `sys_bind`
-
-Add the `bindings` array to `net.c` and implement `sys_bind`:
+Add the `bindings` array directly in `net.c` and implement `sys_bind` to bind ports:
 
 ```c
-
 // the port list for binding
 struct binding bindings[MAX_PORTS];
 
@@ -241,9 +229,7 @@ sys_bind(void)
 }
 ```
 
-### `ip_rx`
-
-The overall logic: parse the raw packet into its headers, check whether the protocol is UDP (we only handle UDP), look up the destination port in the `bindings` array, find an available slot in that port's circular queue, copy the packet fields and payload in, update `head` and `count`, and call `wakeup` to wake any sleeping process waiting on that port. (The `wakeup` target will be explained in `sys_recv` below.)
+Next, implement `ip_rx`. First parse the packet into its header structs and check whether it is a UDP packet (we only handle UDP). Then scan `bindings` for a matching bound port, find the next available slot in that port's ring queue, fill in the packet fields, and copy the payload with `memmove`. Once `head` and `count` are updated in the binding entry, call `wakeup` to wake any waiting process so user-side `sys_recv` can proceed. (What `wakeup` targets is explained in `sys_recv` below.)
 
 ```c
 void
@@ -300,17 +286,15 @@ ip_rx(char *buf, int len)
 }
 ```
 
-### `sys_recv`
-
-`sys_recv` needs to copy the source IP, source port, and payload (up to `maxlen` bytes) to user space, and return the number of bytes copied. If no packet is available yet, it blocks and waits. The system call signature is:
-
-```
-recv(short dport, int *src, short *sport, char *buf, int maxlen)
-```
+The final step is implementing `sys_recv`. It copies the source IP, `sport`, and payload (up to `maxlen` bytes) to user space and returns the number of bytes copied, or blocks if no packet is available yet. Here are its parameters and behavior:
 
 > recv(short dport, int *src, short *sport, char *buf, int maxlen): This system call returns the payload of a UDP packet that arrives with destination port dport.
 
-A key point: `sys_recv` only needs to receive **one** UDP packet per call, so the only loop needed is the one for waiting — there's no iteration over multiple packets.
+```c
+recv(short dport, int *src, short *sport, char *buf, int maxlen)
+```
+
+Here is the implementation. Note that `sys_recv` only needs to return after receiving **one** UDP packet, so aside from the `while` loop used to wait for data, no other receive loop is needed:
 
 ```c
 uint64
@@ -366,11 +350,11 @@ sys_recv(void)
 }
 ```
 
-We use `argint` and `argaddr` to retrieve the arguments passed from user space, then scan the `bindings` array for a matching port. If no data has arrived yet, we call `sleep(&bindings[i], &netlock)` to block — this is the exact channel that `ip_rx` targets with its `wakeup` call. Once woken, we compute the correct index from `head` and `count`, extract the payload, decrement the count, and use `copyout` to copy all the data to user space.
+We retrieve the user-supplied arguments with `argint` and `argaddr`, then scan `bindings` for the matching port. If no data has arrived yet, we call `sleep(&bindings[i], &netlock)` to block until a packet comes in; this is the exact channel that `ip_rx` wakes with `wakeup`. Once woken, we compute the slot index from `head` and `count`, extract the payload from the ring queue, update the queue state, and use `copyout` to copy the data into the user process's memory.
 
-Also note `maxlen`: always cap the actual copy length to the smaller of the available payload length and the caller's `maxlen` before performing the copy.
+Also watch out for `maxlen`: compute the actual copy length against the caller's `maxlen` before calling `copyout`.
 
-Finally, don't forget to implement `sys_unbind`. While the lab notes it's not graded, a complete solution should include it:
+Don't forget to add `sys_unbind` as well. Although the lab notes that unbind is not graded and omitting it will not affect the score, we still include it for a complete solution:
 
 ```c
 uint64
@@ -392,19 +376,19 @@ sys_unbind(void)
 }
 ```
 
-To test Part Two, run `python3 nettest.py grade` in one window and `nettest grade` inside xv6 in another. If everything is working correctly, the Python window should show:
+After finishing Part Two, test it by running `python3 nettest.py grade` in one terminal and `nettest grade` inside xv6 in another. If everything is working, the first window (running Python outside xv6) should show:
 
 ![2026-07-12 19.28.07](./2026-07-12%2019.28.07.png)
 
-And the xv6 window should show:
+In the xv6 window, you should see:
 
 ![2026-07-12 19.28.03](./2026-07-12%2019.28.03.png)
 
----
+These results confirm that the implementation is working properly.
 
-## Full Lab 6 Test
+## Lab 6 Full Test
 
-Once all exercises are complete, run the following command to validate the entire lab:
+After completing all exercises, run the following command to test all of Lab 6 and verify correctness:
 
 ```sh
 ./grade-lab-net
