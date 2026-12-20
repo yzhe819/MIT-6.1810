@@ -10,16 +10,18 @@ The networking chapter is fairly self-contained and feels quite different from t
 
 ## Part One: NIC
 
-This part requires implementing two functions in `kernel/e1000.c`: `e1000_transmit()` and `e1000_recv()`. When `net.c` calls `e1000_transmit()`, it passes a buffer already allocated via `kalloc()` containing the data to send. On the receive side, `e1000_recv()` handles incoming packets written directly into memory buffers managed through a receive ring (RX ring).
+This part requires implementing two functions in `kernel/e1000.c`: `e1000_transmit()` and `e1000_recv()`. When `net.c` calls `e1000_transmit()`, it passes a buffer already allocated via `kalloc()` containing the data to send. On the receive side, `e1000_recv()` handles incoming packets written directly into memory buffers by the NIC via DMA and managed through a receive ring (RX ring).
 
-Start with `e1000_transmit()`. First, understand two key markers: `TDT` and `DD`.
+### Implementing `e1000_transmit()`
+
+Start by understanding the `TDT` register and the `DD` status bit.
 
 ```c
 regs[E1000_TDLEN] = sizeof(tx_ring);
 regs[E1000_TDH] = regs[E1000_TDT] = 0;
 ```
 
-Looking at `e1000_dev.h`, `E1000_TDT` indicates the first available slot in the transmit ring where new data can be written. At initialization, `TDT` is set to 0, meaning we can start filling from index 0 right away (since the ring starts completely empty, index 0 is the first usable slot).
+Looking at `e1000_dev.h`, `E1000_TDT` (Transmit Descriptor Tail) points to the next available slot in the transmit ring. At initialization, `TDT` is set to 0, meaning the ring is completely empty and index 0 is ready for use.
 
 ```c
 for (i = 0; i < TX_RING_SIZE; i++) {
@@ -28,15 +30,15 @@ for (i = 0; i < TX_RING_SIZE; i++) {
 }
 ```
 
-In the `status` field, `E1000_TXD_STAT_DD` is initialized to 1, indicating that these slots are free and ready to accept new data. A value of 0 means the slot is currently in use.
+The `E1000_TXD_STAT_DD` bit in the `status` field is initialized to 1, indicating that the slot is free and ready to accept new data. A value of 0 means the slot is currently in use.
 
-We also need a separate array of the same size as `tx_ring` to track the buffer pointer attached to each slot, so we can free memory later (for example, locating and freeing the buffer from the previous completed transmission):
+We also need a separate array of the same size as `tx_ring` to track the buffer pointer associated with each slot, so we can free the previous buffer once its transmission completes:
 
 ```c
 static char *tx_bufs[TX_RING_SIZE];
 ```
 
-Before coding, trace through the full flow: when a packet arrives to transmit, read `TDT` to find the first available slot in the ring and check its `status` bit to see if it is writable. If the ring is full, return an error. Otherwise, populate the descriptor, clear `status` to 0 to mark the slot as in use, and update `TDT`.
+Before coding, trace through the full flow: when a packet arrives to transmit, read `TDT` to find the next available slot in the ring and check its `DD` status bit to see if it is writable. If the ring is full, return an error. Otherwise, populate the descriptor, clear `status` to 0 to mark the slot as in use, and update `TDT`.
 
 Note: we also need to set two flags in `cmd`: `E1000_TXD_CMD_EOP` marks this descriptor as the last one for the packet, and `E1000_TXD_CMD_RS` tells the NIC to write status back to the descriptor once transmission finishes (setting the `DD` bit back to 1).
 
@@ -89,19 +91,19 @@ Then run `tcpdump -XXnr packets.pcap` in another terminal. Output like the follo
 
 ![2026-07-12 16.42.41](./2026-07-12%2016.42.41.png)
 
-Next is `e1000_recv()`.
+### Implementing `e1000_recv()`
 
 ```c
 regs[E1000_RDT] = RX_RING_SIZE - 1;
 ```
 
-Looking at initialization, `RDT` is offset back by 1 (`RX_RING_SIZE - 1`), so we must add 1 modulo `RX_RING_SIZE` to get the first descriptor ready to read. The lab hint mentions this as well:
+Notice that `RDT` is initialized to `RX_RING_SIZE - 1` rather than `0`, so we must add 1 modulo `RX_RING_SIZE` to get the first descriptor ready to read. The lab hint calls this out explicitly:
 
 > First ask the E1000 for the ring index at which the next waiting received packet (if any) is located, by fetching the E1000_RDT register and adding one modulo RX_RING_SIZE.
 
 Likewise, `status` defaults to 0 at initialization: `status = 0` means the NIC has not written data into that buffer yet (so it is not readable), whereas `DD = 1` means a packet has been written and is ready to read.
 
-> The e1000 can deliver more than one packet per interrupt
+> The e1000 can deliver more than one packet per interrupt.
 
 As the hint notes, a single interrupt can deliver multiple packets, so we use a `while` loop to keep stepping through the ring until no new packets remain.
 
@@ -154,9 +156,15 @@ Then run `tcpdump -XXnr packets.pcap` in another terminal. Output like the follo
 
 ## Part Two: UDP Receive
 
-This part adds support for handling UDP packets.
+This part adds support for handling UDP packets in xv6's network stack.
 
-Three main functions are involved: `ip_rx()`, `sys_recv()`, and `sys_bind()`. `sys_bind` initializes and binds a port; `ip_rx` checks whether an incoming packet is UDP and matches a bound port, then enqueues the data; `sys_recv` runs on the user-process side, dequeues packets placed by `ip_rx`, and copies them out to the current `proc`'s user memory.
+Three main functions are involved: `ip_rx()`, `sys_recv()`, and `sys_bind()`:
+
+- `sys_bind` handles initialization and port binding.
+- `ip_rx` checks whether an incoming packet is UDP, verifies that its destination port matches a bound port, and enqueues the packet's data.
+- `sys_recv` runs on the user-process side, dequeues packets placed by `ip_rx`, and copies them out to the current `proc`'s user memory.
+
+### Data Structures
 
 As usual, start with the simplest piece: initialization. We maintain an array tracking which ports are bound and whether each slot is in use, along with a `queue` to hold incoming packets and a count of queued packets:
 
@@ -185,6 +193,8 @@ struct binding {
 ```
 
 We also define a `udp_pkt` struct adapted from the existing `udp` struct with two extra fields: `sip` (source IP address) and `payload` (the UDP payload itself, excluding the Ethernet, IP, and UDP headers). Since the payload size has a fixed system upper bound, we store it directly in a fixed-size array; later we allocate a fresh buffer with `kalloc`, copy the data over, and free the original buffer.
+
+### `sys_bind`
 
 Add the `bindings` array directly in `net.c` and implement `sys_bind` to bind ports:
 
@@ -229,7 +239,9 @@ sys_bind(void)
 }
 ```
 
-Next, implement `ip_rx`. First parse the packet into its header structs and check whether it is a UDP packet (we only handle UDP). Then scan `bindings` for a matching bound port, find the next available slot in that port's ring queue, fill in the packet fields, and copy the payload with `memmove`. Once `head` and `count` are updated in the binding entry, call `wakeup` to wake any waiting process so user-side `sys_recv` can proceed. (What `wakeup` targets is explained in `sys_recv` below.)
+### `ip_rx`
+
+The overall logic: parse the packet into its header structs and check whether it is a UDP packet (we only handle UDP). Then scan `bindings` for a matching bound port, find the next available slot in that port's ring queue, fill in the packet fields, and copy the payload with `memmove`. Once `head` and `count` are updated in the binding entry, call `wakeup` to wake any waiting process so user-side `sys_recv` can proceed. (What `wakeup` targets is explained in `sys_recv` below.)
 
 ```c
 void
@@ -286,13 +298,17 @@ ip_rx(char *buf, int len)
 }
 ```
 
-The final step is implementing `sys_recv`. It copies the source IP, `sport`, and payload (up to `maxlen` bytes) to user space and returns the number of bytes copied, or blocks if no packet is available yet. Here are its parameters and behavior:
+### `sys_recv`
 
-> recv(short dport, int *src, short *sport, char *buf, int maxlen): This system call returns the payload of a UDP packet that arrives with destination port dport.
+`sys_recv` copies the source IP, source port (`sport`), and payload (up to `maxlen` bytes) to user space and returns the number of bytes copied, or blocks if no packet is available yet. Its signature is:
 
 ```c
 recv(short dport, int *src, short *sport, char *buf, int maxlen)
 ```
+
+As the lab instructions specify:
+
+> This system call returns the payload of a UDP packet that arrives with destination port dport.
 
 Here is the implementation. Note that `sys_recv` only needs to return after receiving **one** UDP packet, so aside from the `while` loop used to wait for data, no other receive loop is needed:
 
@@ -352,7 +368,7 @@ sys_recv(void)
 
 We retrieve the user-supplied arguments with `argint` and `argaddr`, then scan `bindings` for the matching port. If no data has arrived yet, we call `sleep(&bindings[i], &netlock)` to block until a packet comes in; this is the exact channel that `ip_rx` wakes with `wakeup`. Once woken, we compute the slot index from `head` and `count`, extract the payload from the ring queue, update the queue state, and use `copyout` to copy the data into the user process's memory.
 
-Also watch out for `maxlen`: compute the actual copy length against the caller's `maxlen` before calling `copyout`.
+Also watch out for `maxlen`: cap the copy length to the smaller of the available payload length and the caller's `maxlen` before calling `copyout`.
 
 Don't forget to add `sys_unbind` as well. Although the lab notes that unbind is not graded and omitting it will not affect the score, we still include it for a complete solution:
 

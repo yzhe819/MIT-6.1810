@@ -2,15 +2,15 @@
 
 [English](./lab4-xv6-traps-solution.md) · [中文](./lab4-xv6-traps-solution-zh.md)
 
-**Overview:** Understand trap-based system call flow, implement kernel backtrace, and add periodic user-level alarms (`sigalarm`/`sigreturn`).
+**Overview:** Understand the trap-based system call flow, implement a kernel backtrace, and add periodic user-level alarms (`sigalarm`/`sigreturn`).
 
 **Difficulty:** `risc-v assembly` (easy) · `backtrace` (moderate) · `alarm` (hard)
 
-## RISC-V assembly (easy)
+## RISC-V Assembly (easy)
 
-**1. Which registers hold function arguments? For example, when `main` calls `printf`, which register stores argument `13`?**
+**1. Which registers hold function arguments? For example, when `main` calls `printf`, which register holds the argument `13`?**
 
-General-purpose registers are `x0` to `x31` (32 total). Among them, `a0` to `a7` are used for function arguments.
+RISC-V has 32 general-purpose registers (`x0` through `x31`), 8 of which (`a0` through `a7`) are used to pass function arguments.
 
 ```asm
   2a:	0800                	addi	s0,sp,16
@@ -19,21 +19,21 @@ General-purpose registers are `x0` to `x31` (32 total). Among them, `a0` to `a7`
   2e:	45b1                	li	a1,12
 ```
 
-From the disassembly, `13` is stored in register `a2`.
+Looking at the disassembly, `13` is loaded into register `a2`.
 
-From source-level analysis, `printf` has three arguments:
+Checking the C source confirms that `printf` takes three arguments:
 
 ```c
 printf("%d %d\n", f(8)+1, 13);
 ```
 
-`a0` holds the pointer to `"%d %d\n"`, `a1` holds `f(8)+1`, and `a2` holds `13`, which matches the disassembly.
+Register `a0` holds the pointer to the format string `"%d %d\n"`, `a1` holds the result of `f(8)+1`, and `a2` holds `13`—matching the disassembly.
 
-**2. In `main`'s assembly, where is the call to function `f`? Where is the call to function `g`? (Hint: the compiler may inline functions.)**
+**2. Where is the call to function `f` in the assembly code for `main`? Where is the call to function `g`? (Hint: the compiler may inline functions.)**
 
-A global search for `jal` or `call` instructions shows no explicit call to `f` or `g`.
+Searching the disassembly for `jal` or `call` instructions turns up no calls to either `f` or `g`.
 
-Compare source and disassembly:
+Comparing the C source with the generated assembly explains why:
 
 ```c
 int g(int x) {
@@ -75,8 +75,9 @@ int f(int x) {
   22:	8082                	ret
 ```
 
-Function `f` does not call `g` at runtime; the compiler inlined `g` (`x+3`) directly into `f`.  
-Likewise, `f` is inlined in `main`, so there is no visible `jal`/`call` for `f` either.
+As the disassembly shows, `f` never calls `g`. Instead, the compiler inlines `g` directly into `f`, performing the `x+3` computation inside `f` before returning. Because `f` does nothing other than call `g`, the compiler inlines `g` completely, leaving `f` and `g` with identical assembly code.
+
+Similarly, the compiler inlines `f` into `main`, which is why no `jal` or `call` instruction to either function appears in the disassembly.
 
 **3. At what address is `printf` located?**
 
@@ -94,7 +95,7 @@ fprintf(int fd, const char *fmt, ...)
  718:	e822                	sd	s0,16(sp)
 ```
 
-By global search in disassembly, the address for `printf` is `0x714`.
+Note that searching for `printf` in the disassembly first matches `fprintf` at `0x714` (shown above); `printf` itself is located at `0x73e`, as seen in the `jal 73e <printf>` instruction in Question 4 below.
 
 **4. After the `jal` to `printf` in `main`, what is the value in register `ra`?**
 
@@ -117,7 +118,7 @@ void main(void) {
   3e:	2ba000ef          	jal	2f8 <exit>
 ```
 
-`jal` writes the return address (the next instruction address) to `ra`, so `ra = 0x3c`.
+Because the `jal` instruction automatically writes the address of the next instruction into `ra` as the return address for when the callee returns, `ra` holds `0x3c`.
 
 **5. What is the output of the following code?**
 
@@ -126,7 +127,7 @@ unsigned int i = 0x00646c72;
 printf("H%x Wo%s", 57616, (char *) &i);
 ```
 
-Running after modifying `call.c` gives:
+Modifying `call.c` and running it in xv6 produces the following output:
 
 ```sh
 xv6 kernel is booting
@@ -138,22 +139,23 @@ $ call
 HE110 World$ 
 ```
 
-`57616` in hex is `0xe110`, so `%x` prints `e110`.  
-`i = 0x00646c72`; on little-endian RISC-V, bytes in memory are `0x72 0x6c 0x64 0x00`, i.e. `"rld\0"`, so `%s` prints `rld`.
+In hexadecimal, `57616` is `0xE110`, so `%x` prints uppercase `E110` (as xv6's `user/printf.c` formats hexadecimal digits in uppercase).
 
-Combined output is `Hello World`.
+The variable `i` holds `0x00646c72`. Because RISC-V is little-endian, its bytes are stored in memory from lowest address to highest address as `0x72`, `0x6c`, `0x64`, and `0x00`—corresponding to the ASCII characters `'r'`, `'l'`, `'d'`, and the null terminator `'\0'`. Passing `(char *) &i` to `%s` therefore prints `rld`.
 
-On a big-endian machine, reverse byte order to get equivalent behavior, e.g. `i = 0x726c6400`.
+Combining the two parts yields `HE110 World`.
+
+On a big-endian machine, the most significant byte is stored at the lowest address (the opposite of little-endian order), so we simply reverse the byte order of `i` to `0x726c6400`.
 
 **6. In `printf("x=%d y=%d", 3);`, what is printed after `y=`?**
 
-Only one integer argument (`3`) is provided. The second `%d` tries to read another argument (effectively from whatever value is currently in the corresponding argument register/stack slot). That value is garbage, so output after `y=` is undefined behavior.
+Because only the format string (`a0`) and a single integer `3` (`a1`) are passed, the second `%d` reads whatever value happens to be sitting in register `a2` and prints it after `y=`. Since `a2` was never explicitly set for this call, it still holds a leftover garbage value from prior execution, so the printed number is meaningless and constitutes undefined behavior—just like forgetting to supply an argument to `printf` in C.
 
 ## Backtrace (moderate)
 
-Following the lab instructions, first add declarations/configuration in `kernel/defs.h` and `kernel/riscv.h`.
+Following the lab hints, start by adding the function prototype and helper needed for stack walking in `kernel/defs.h` and `kernel/riscv.h`.
 
-Add in `kernel/defs.h`:
+Add the `backtrace` prototype to `kernel/defs.h`:
 
 ```c
 int             printf(char*, ...) __attribute__ ((format (printf, 1, 2)));
@@ -162,9 +164,9 @@ void            printfinit(void);
 void            backtrace(void);
 ```
 
-Then add the provided helper in `kernel/riscv.h` near the top:
+Next, add the `r_fp()` helper from the lab hints near the top of `kernel/riscv.h`:
 
-```h
+```c
 #ifndef __ASSEMBLER__
 
 static inline uint64
@@ -176,15 +178,15 @@ r_fp()
 }
 ```
 
-`backtrace` uses this helper to read frame pointer `s0`.
+Inside `backtrace()`, we call `r_fp()` to read the current frame pointer; under the hood, `r_fp()` uses inline assembly to read register `s0`.
 
 > To help with backtraces, the compiler generates machine code that maintains a stack frame on the stack corresponding to each function in the current call chain. Each stack frame consists of the return address and a "frame pointer" to the caller's stack frame.
 
-Core logic: get current frame pointer via `r_fp()`. Each frame contains return address and previous frame pointer.
+With `r_fp()` in place, we can implement the core `backtrace()` function in `kernel/printf.c`. Starting from the current frame pointer returned by `r_fp()`, we walk the stack frames described in the hint above, where each frame holds two entries: the saved return address and a pointer to the caller's stack frame.
 
-> Register s0 contains a pointer to the current stack frame (it actually points to the the address of the saved return address on the stack plus 8).
+> Register s0 contains a pointer to the current stack frame (it actually points to the address of the saved return address on the stack plus 8).
 
-So `fp-8` gives saved return address, `fp-16` gives previous frame pointer. Use `PGROUNDUP(fp)` as stack top boundary, and walk frame-by-frame until top/end.
+From this layout, `fp - 8` holds the saved return address, and `fp - 16` holds the caller's frame pointer. We compute the top of the stack page using `PGROUNDUP(fp)` and walk upward along the chain of stack frames until we reach the top of the stack or the end of the chain:
 
 ```c
 void
@@ -209,7 +211,7 @@ backtrace(void)
 }
 ```
 
-Finally, call `backtrace` in `panic` and `sys_pause`:
+Finally, call `backtrace()` from both `panic()` and `sys_pause()`:
 
 ```c
 void
@@ -239,11 +241,11 @@ sys_pause(void)
 
 ## Alarm (hard)
 
-Following the lab hints, first complete syscall/user-space plumbing.
+Following the lab hints, start by wiring up the build configuration and system call plumbing.
 
-Update Makefile to include `alarmtest`:
+First, add `alarmtest` to `UPROGS` in `Makefile` so that `alarmtest.c` is compiled as an xv6 user program:
 
-```
+```makefile
 UPROGS += \
 	$U/_call\
 	$U/_bttest\
@@ -251,9 +253,9 @@ UPROGS += \
 endif
 ```
 
-Add declarations in `user/user.h`:
+Next, add the user-space function prototypes to `user/user.h`:
 
-```h
+```c
 // umalloc.c
 void* malloc(uint);
 void free(void*);
@@ -263,21 +265,25 @@ int sigalarm(int ticks, void (*handler)());
 int sigreturn(void);
 ```
 
-Add syscall entries in `user/usys.pl`:
+Append the system call entries to the end of `user/usys.pl`:
 
 ```pl
 entry("sigalarm");
 entry("sigreturn");
 ```
 
-Then update `kernel/syscall.h` and `kernel/syscall.c`:
+Next, register the new system calls on the kernel side in `kernel/syscall.h` and `kernel/syscall.c` so they can be dispatched properly.
 
-```h
+Assign system call numbers `22` and `23` in `kernel/syscall.h`:
+
+```c
 #define SYS_mkdir      20
 #define SYS_close      21
 #define SYS_sigalarm   22
 #define SYS_sigreturn  23 
 ```
+
+Declare both handlers and add them to the system call dispatch table in `kernel/syscall.c`:
 
 ```c
 extern uint64 sys_mkdir(void);
@@ -291,7 +297,7 @@ extern uint64 sys_sigreturn(void);
 [SYS_sigreturn]   sys_sigreturn,
 ```
 
-Add initial stubs in `kernel/sysproc.c`:
+Finally, add stub implementations for both system calls. Because alarm handling is closely tied to per-process state (`struct proc`), `sys_sigalarm` and `sys_sigreturn` belong in `kernel/sysproc.c`:
 
 ```c
 uint64
@@ -307,21 +313,21 @@ sys_sigreturn(void)
 }
 ```
 
-After scaffolding is complete, implement core alarm logic.
+With the system call scaffolding in place, we can move on to implementing the core alarm logic.
 
-`sigalarm` sets an interval (ticks) and handler function address.  
-When timer interrupts reach that interval, trap handling should jump to handler.  
-When handler finishes, it calls `sigreturn` so execution can resume from interrupted context.
+Before writing the code, let's outline the overall design. A process configures its alarm via `sigalarm(ticks, handler)`, which takes two arguments: an interval (how many clock ticks should elapse before invoking the handler) and a `handler` function pointer. When the handler finishes executing, it calls `sigreturn()` to signal that alarm handling is complete and resume the interrupted user code.
 
 > Every tick, the hardware clock forces an interrupt, which is handled in usertrap() in kernel/trap.c.
 
-At each timer interrupt, update tick count; when reaching interval, save full trapframe and replace `epc` with handler address. On return to user mode, execution enters handler. `sigreturn` restores saved trapframe and returns to the original code path.
+When a timer interrupt fires, the CPU traps into kernel mode and enters `usertrap()`. Once trap handling finishes, the registers saved in the process's `trapframe` are restored to the CPU; critically, the value in `trapframe->epc` is restored to the program counter (PC) when `sret` executes, causing the CPU to jump back to that address and resume execution as if the interrupt had never happened.
+
+We can hook directly into this path: on each timer interrupt, increment the process's `ticks` counter and check whether it has reached the configured `interval`. Once it does, reset `ticks`, save a copy of the current `trapframe`, and overwrite `trapframe->epc` with the address of the alarm `handler`. When `sret` returns to user space, the CPU automatically jumps into the handler instead of the interrupted instruction. Once the handler completes and invokes `sigreturn()`, the kernel restores the saved `trapframe`, returning execution to the original interrupted function.
 
 > Prevent re-entrant calls to the handler----if a handler hasn't returned yet, the kernel shouldn't call it again. test2 tests this.
 
-So we need an extra process-state flag indicating whether handler is currently running.
+Because the kernel must not invoke the handler again while a previous invocation is still running, we also need a status field on the process to track whether the handler is currently active.
 
-Add fields to `struct proc`:
+With the design clear, start by extending `struct proc` in `kernel/proc.h`:
 
 ```c
 struct proc {
@@ -356,9 +362,9 @@ struct proc {
 };
 ```
 
-`save` stores a full trapframe snapshot; `ticks` counts elapsed ticks; `interval` stores user setting; `handler` stores handler address; `alarm_state` tracks handler running state.
+Here, `save` holds a full copy of the process's `trapframe`, `ticks` counts the elapsed timer ticks, `interval` stores the user-configured alarm period, `handler` stores the alarm handler's address, and `alarm_state` tracks whether the handler is currently running.
 
-Then initialize/free these fields in `allocproc`/`freeproc`:
+Next, update `allocproc()` and `freeproc()` in `kernel/proc.c` to initialize and clean up these new fields: zero out all the alarm fields, and allocate and free `save` in the same way as `trapframe`:
 
 ```c
 static struct proc*
@@ -447,7 +453,7 @@ freeproc(struct proc *p)
 }
 ```
 
-Implement `sys_sigalarm` to persist interval and handler:
+Next, implement `sys_sigalarm()` in `kernel/sysproc.c` to store the user-supplied tick interval and handler address in the process's `interval` and `handler` fields. Note that we use `argint()` and `argaddr()` to retrieve the user arguments passed to the system call:
 
 ```c
 uint64
@@ -468,7 +474,7 @@ sys_sigalarm(void)
 }
 ```
 
-Update `usertrap`:
+Then update `usertrap()` in `kernel/trap.c`:
 
 ```c
 uint64
@@ -543,9 +549,9 @@ usertrap(void)
 }
 ```
 
-The new logic is in `if(which_dev == 2)`: when timer interrupt arrives, increment `ticks`; when interval is reached and no handler is currently running, reset ticks, snapshot trapframe to `save`, rewrite `epc` to handler, and mark `alarm_state=1`.
+The new logic lives inside the `if(which_dev == 2)` timer-interrupt branch: first check whether an alarm `interval` is set, and if so, increment `ticks` on each timer interrupt. Once `ticks` reaches `interval` and the alarm handler is not already running (`alarm_state == 0`), reset `ticks`, copy the full `trapframe` into `save`, overwrite `trapframe->epc` with the handler's address, and set `alarm_state = 1` so execution jumps directly into the handler upon returning to user space.
 
-After handler executes, `sys_sigreturn` clears state and restores trapframe:
+When the handler finishes, it invokes `sigreturn()`. In `sys_sigreturn()`, we clear `alarm_state` and restore the saved `trapframe`:
 
 ```c
 uint64
@@ -562,11 +568,11 @@ sys_sigreturn(void)
 
 > Make sure to restore a0. sigreturn is a system call, and its return value is stored in a0.
 
-So we directly return restored `a0` from trapframe.
+Returning `p->trapframe->a0` directly preserves the original `a0` value from the restored `trapframe` (since the syscall path writes `sys_sigreturn()`'s return value into `a0`).
 
 ## Lab 4 Full Test
 
-After completing all parts, run full Lab 4 grading:
+After completing all exercises, run the full Lab 4 grading script to verify correctness:
 
 ```sh
 ./grade-lab-traps

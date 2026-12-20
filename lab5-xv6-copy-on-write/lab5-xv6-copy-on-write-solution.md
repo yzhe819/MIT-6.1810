@@ -2,29 +2,24 @@
 
 [English](./lab5-xv6-copy-on-write-solution.md) · [中文](./lab5-xv6-copy-on-write-solution-zh.md)
 
-**Overview:** Implement COW fork in xv6 by sharing physical pages at first, copying on demand when writes happen, and correctly maintaining physical-page reference counts.
+**Overview:** Implement copy-on-write (COW) `fork()` in xv6 by initially sharing physical pages between parent and child, copying pages on demand when writes occur, and accurately maintaining physical-page reference counts.
 
-**Difficulty:** `implement copy-on-write fork`
+**Difficulty:** `implement copy-on-write fork` (hard)
 
 ## Implement copy-on-write fork (hard)
 
-In xv6, the `fork()` system call copies all user-space memory from the parent into the child. This copy work is often wasted: after `fork()`, the child usually calls `exec()`, and `exec()` discards the copied memory. That means most copied pages are never used.  
-So we introduce COW (copy-on-write): delay physical-page allocation and copying until it is truly needed (if it is needed at all).
+In xv6, the `fork()` system call copies all of a parent process's user-space memory into the child. Much of this copying is often wasted: right after `fork()`, the child typically calls `exec()`, which discards the copied address space so that most of those duplicated pages are never used. Copy-on-write (COW) solves this by deferring the allocation and copying of physical memory pages until they are actually needed—if ever.
 
-Before coding, it helps to make the full flow clear:
+Before writing any code, it helps to outline the overall design:
 
-1. In the parent→child memory duplication step, change from "copy data into newly allocated pages" to "parent and child both point to the same physical pages."
-2. To prevent parent/child from writing the same page at the same time, mark those pages read-only.
-3. Only when a write actually happens (trap: store page fault), allocate a new page, copy content, and update the PTE.
-4. For memory reclamation, because multiple processes may share the same physical page, we cannot free directly. We need reference counts per page and free only when no process still needs that page.
+1. **Share pages on `fork()`:** Change the step that duplicates memory from parent to child so that instead of copying contents into freshly allocated pages, both processes map the same underlying physical pages.
+2. **Protect shared pages:** To prevent the parent and child from overwriting the same physical memory simultaneously, mark those shared pages read-only.
+3. **Copy on write:** Only when a process actually writes to a shared page (trapping with a store page fault) do we allocate a new physical page, copy the original contents into it, and update the faulting process's PTE.
+4. **Reference-counted reclamation:** Because multiple processes can now share the same physical page, we can no longer reclaim a page immediately on `kfree()`. Instead, we track how many processes reference each physical page and free it only when its reference count drops to zero.
 
 ### Page reference counter
 
-Start with the simplest part: page reference counting.  
-This can be implemented first without breaking existing logic, and it gives a clean base for later COW changes.
-
-In `kernel/kalloc.c`, add a counter array.  
-Each physical page needs one counter entry, so we compute page count by `(PHYSTOP - KERNBASE) / PGSIZE`.
+Starting with the page reference counter is the simplest entry point: it does not break any existing kernel behavior and provides a clean foundation while we map out the rest of the COW logic. First, add a `counter` array in `kernel/kalloc.c`. Because every physical page needs its own reference count, we compute the total number of pages as `(PHYSTOP - KERNBASE) / PGSIZE` and size the array accordingly:
 
 ```c
 struct {
@@ -37,18 +32,13 @@ struct {
 uint8 counter[(PHYSTOP - KERNBASE)/PGSIZE];
 ```
 
-Then in `kernel/riscv.h`, add a helper macro to map physical address → counter index:
+Next, define a helper macro in `kernel/riscv.h` to convert a physical address into its index in the reference-count array:
 
-```h
+```c
 #define PA2IDX(pa) (((uint64)(pa) - KERNBASE) / PGSIZE) // find the index of specific page
 ```
 
-Next, add two helper functions and export them for other code to use:
-- increment refcount for the page containing `pa`
-- decrement refcount for the page containing `pa`
-- return the updated value
-
-Locking is required to avoid races.
+Then add two helper functions in `kernel/kalloc.c` to increment and decrement the reference count of the page containing `pa`, returning the updated count. Both operations must acquire `kmem.lock` to avoid data races under concurrent access:
 
 ```c
 uint8
@@ -74,16 +64,16 @@ decrefcnt(void *pa)
 }
 ```
 
-Export them in `kernel/defs.h`:
+Export both functions in `kernel/defs.h`:
 
-```h
+```c
 void            kfree(void *);
 void            kinit(void);
 uint8           increfcnt(void *);
 uint8           decrefcnt(void *);
 ```
 
-Now update `kfree`: only really free the page when refcount becomes zero (no process is still using it).
+Update `kfree()` accordingly so that it returns a physical page to the free list only when its reference count reaches zero (meaning no process still uses it):
 
 ```c
 void
@@ -112,9 +102,7 @@ kfree(void *pa)
 }
 ```
 
-Allocation and initialization need two changes:
-
-1. When a brand-new page is allocated to a process, increment refcount:
+Allocation and initialization require two additional updates. First, whenever `kalloc()` allocates a new page, increment its reference count:
 
 ```c
 void *
@@ -136,8 +124,7 @@ kalloc(void)
 }
 ```
 
-2. During init, if we do not set counters first, `kfree` will call `decrefcnt` from zero and underflow to 255 (`uint8` wraparound).  
-So in `freerange`, increment first, then `kfree`:
+Second, during memory initialization in `freerange()`, each page's reference count starts at `0`. Without incrementing the count beforehand, `kfree()` would decrement it from `0` to `-1`, wrapping around to `255` because the counter array uses `uint8`. Calling `increfcnt()` right before `kfree()` avoids this underflow:
 
 ```c
 void
@@ -159,18 +146,17 @@ freerange(void *pa_start, void *pa_end)
 }
 ```
 
-That is everything needed for the page reference counter.  
-Next, we modify the parent→child memory-copy step in `uvmcopy`.
+That completes the reference-counting layer. Next, we update `uvmcopy()` to replace eager memory copying with copy-on-write sharing between parent and child.
 
-### Changes to `uvmcopy`
+### Updating `uvmcopy`
 
-First, define one PTE bit to mark COW state in `kernel/riscv.h`:
+First, define a PTE flag bit in `kernel/riscv.h` to mark pages in the COW state:
 
-```h
+```c
 #define PTE_C (1L << 8)
 ```
 
-Then modify `uvmcopy`:
+Then update `uvmcopy()` in `kernel/vm.c`:
 
 ```c
 int
@@ -211,15 +197,17 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 }
 ```
 
-Logic summary:
-- Read page `flags`.
-- If writable, remove write permission and mark as COW.
-- Map the same parent physical page `pa` into child page table.
-- Increment refcount for that physical page.
+For each valid page in the parent's address space, `uvmcopy()` performs the following steps:
+
+- Reads the physical address `pa` and permission bits `flags` from the parent's PTE.
+- If the page is writable (`PTE_W`), clears `PTE_W` and sets `PTE_C` to mark it as copy-on-write.
+- Writes the updated flags back into the parent's own PTE (`*pte = PA2PTE(pa) | flags;`) so that subsequent writes by the parent also trigger a store page fault.
+- Maps the same physical page `pa` into the child's page table with the updated flags.
+- Increments the reference count for `pa`.
 
 ### `usertrap` and `vmfault`
 
-In `usertrap(void)`, this part is exactly where we handle page faults:
+In `kernel/trap.c`, `usertrap()` already catches user page faults and dispatches them to `vmfault()`:
 
 ```c
 } else if((r_scause() == 15 || r_scause() == 13) &&
@@ -227,11 +215,9 @@ In `usertrap(void)`, this part is exactly where we handle page faults:
     // page fault on lazily-allocated page
 ```
 
-> `scause == 15` means store page fault, `scause == 13` means load page fault.
+> `scause == 15` indicates a store page fault, and `scause == 13` indicates a load page fault.
 
-Below is the updated `vmfault`.  
-From the call above, write faults pass `read=0`, so if `read==1`, we return early.  
-The key changes are in `if (ismapped(pagetable, va))`.
+Below is the updated `vmfault()` implementation in `kernel/vm.c`. From the `usertrap()` call above, write faults pass `read == 0`, so on an already-mapped page we immediately return `0` when `read == 1`. All of the COW handling lives inside the `if(ismapped(pagetable, va))` branch:
 
 ```c
 uint64
@@ -280,20 +266,15 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
 }
 ```
 
-The logic is:
-- Only when writing to an already mapped page (the real child-write case), we find the PTE and check COW state.
-- Only for COW pages, allocate a new page and do three things:
-  1. update flags (remove COW mark, restore write permission),
-  2. copy old data to new page,
-  3. try to free old page (`kfree`) to drop one reference, since child no longer needs that old physical page.
+The fault-handling logic works as follows: when a process (either the parent or the child) writes to an already-mapped page, `vmfault()` looks up the PTE for `va` and checks whether `PTE_C` is set. Only for COW pages does it allocate a fresh physical page and perform three steps:
 
-### Change `copyout`
+1. Update the flags to clear `PTE_C` and restore `PTE_W`, since the newly allocated page is now private and writable.
+2. Copy the original page contents into the new page and update the PTE to point to it.
+3. Call `kfree()` on the old physical page to decrement its reference count, since the writing process no longer depends on the shared page (releasing it if no other process still references it).
 
-Finally, we still need one last change: `copyout`.
+### Updating `copyout`
 
-In `kernel/vm.c`, add one more PTE check:
-- if current page is COW, call `vmfault` to allocate/update page and refresh `pa0`
-- if allocation fails (`pa0 == 0`), return `-1`
+The final piece of the implementation is updating `copyout()` in `kernel/vm.c`. Before writing to a user page, check its PTE: if the page is marked COW (`PTE_C`), call `vmfault()` to allocate a private copy and refresh `pa0`, returning `-1` if allocation fails (`pa0 == 0`). If the page is neither COW nor writable, reject the write and return `-1`:
 
 ```c
 int
@@ -338,43 +319,35 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 }
 ```
 
-Why modify `copyout`?  
-Because kernel-mode writes into user memory do not trigger user page faults.  
-So we must manually check whether the target page is COW. If yes, we must do the COW split first, then continue writing.
+Why is this change to `copyout()` necessary? Because `copyout()` translates the user virtual address `dstva` to its underlying physical address and writes through the kernel's direct physical-memory mapping, bypassing the user PTE's read-only permission. As a result, kernel-mode writes into user memory do not trigger a user store page fault. Without explicitly checking for `PTE_C` and invoking `vmfault()` to split the COW page first, the kernel would silently overwrite a shared physical page still used by other processes.
 
-Run `cowtest`, expected output:
+Running `cowtest` produces the following output:
 
 ![2026-07-12 03.26.44](./2026-07-12%2003.26.44.png)
 
-## Design discussion
+## Design Discussion
 
-> Why do COW only for physical memory? Why not go even more lazy and avoid copying the full parent page-table structure too, and only build mappings when really needed?
+> Why apply COW only to physical memory instead of going a step further—avoiding copying the entire parent page-table structure during `fork()` and creating mappings lazily only when needed? Wouldn't that be even lazier and simpler?
 
-First, copying page-table metadata is much cheaper than copying user data.  
-Copying user data means copying full physical-page contents.  
-Copying one PTE is just updating one 8-byte integer.
+First, copying page-table metadata is far cheaper than copying user memory: duplicating user data copies an entire physical page of memory, whereas copying a page-table entry writes only a single 8-byte integer.
 
-COW is meant to postpone expensive work (real data copies), ideally forever for pages that are never written.  
-Cheap work (setting up mappings) is not worth postponing: little cost saved, but more complexity introduced.
+The core idea behind COW is to defer *expensive* work (copying actual page data) for as long as possible—ideally avoiding it altogether if a page is never written. Deferring *cheap* work (creating page-table mappings) saves very little while introducing substantial overhead.
 
-After `fork()`, the child almost immediately accesses existing memory:
-- it resumes execution at the return point (text segment),
-- reads/writes its stack (return address, locals),
-- accesses inherited heap/global memory.
+Right after `fork()` returns, the child immediately accesses much of its existing address space:
 
-A freshly forked child has not requested any brand-new memory yet. It just needs to keep running with existing memory.  
-If those PTEs do not exist, what happens? Immediate page faults, likely one per page, because the child page table would be mostly empty.
+- executing instructions starting from the `fork()` return site (the text segment),
+- reading and writing its stack (return addresses and local variables), and
+- accessing inherited heap and global data.
 
-What could have been done in one cheap kernel loop during `fork()` (bulk PTE setup) becomes many user→kernel traps at runtime, one page at a time.  
-That does not make things faster. It splits one cheap operation into many operations and adds trap/context-switch overhead, often making it slower.
+A newly forked child is not requesting brand-new memory yet; it simply needs to continue running with its existing code and stack. If the PTEs for those pages did not exist, nearly every accessed page would immediately trigger a page fault because the child's page table would start out almost empty.
 
-So the better approach is:
-- copy page-table structure eagerly,
-- apply COW only to physical-page data.
+What `fork()` can do cheaply in one tight kernel loop—populating all PTEs in bulk purely in memory—would instead turn into a series of user-to-kernel traps, filling in PTEs one page at a time and paying trap and context-switch overhead on every fault. Rather than speeding anything up, splitting one inexpensive batch operation into many trapped operations would make execution slower.
 
-## Lab 5 full test
+Copying the page-table structure eagerly while applying COW only to physical memory pages is therefore the better trade-off.
 
-After finishing all tasks, run the full Lab 5 test suite to validate correctness:
+## Lab 5 Full Test
+
+After completing the implementation, run the full Lab 5 grading script to verify correctness:
 
 ```sh
 ./grade-lab-cow

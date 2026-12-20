@@ -2,13 +2,13 @@
 
 [English](./lab3-xv6-page-tables-solution.md) · [中文](./lab3-xv6-page-tables-solution-zh.md)
 
-**Overview:** Explore the RISC-V page table mechanism, implement page-table inspection/printing, speed up `getpid()` via a shared read-only page, and add superpage support in xv6.
+**Overview:** Explore the RISC-V page-table mechanism, inspect and print page tables, speed up `getpid()` via a shared read-only page, and add superpage support to xv6.
 
 **Difficulty:** `inspect a user-process page table` (easy) · `speed up system calls` (easy) · `print a page table` (easy) · `use superpages` (moderate/hard)
 
-## Inspect a user-process page table (easy)
+## Inspect a User-Process Page Table (easy)
 
-Run `print_pgtbl` as required by the lab to print page-table information:
+Following the lab instructions, run `print_pgtbl` to inspect the user process's page table. The output is as follows:
 
 ```sh
 xv6 kernel is booting
@@ -45,47 +45,46 @@ usertrap(): unexpected scause 0xd pid=4
 $ 
 ```
 
-Start from the first line:
+Let's start by analyzing the first line of the output:
 
 ```sh
 va 0x0 pte 0x21FC885B pa 0x87F22000 perm 0x5B
 ```
 
-- `va` is the virtual address (virtual page base). For the first line, this page starts at `0x0`, with 4KB page size (`0x0` to `0xfff`), and the next page starts at `0x1000`.
-- `pte` (page table entry) stores both translation and permission bits. For `pte = 0x21FC885B`:
+`va` is the virtual address corresponding to the starting address of the virtual page. In this first entry, the page starts at `0x0` with a 4KB page size (covering `0x0` through `0xfff`), so the next page begins at `0x1000`.
+
+`pte` (page table entry) is an entry in the page table that translates a virtual address to a physical address and stores the page's access permissions. Expanding `pte = 0x21FC885B` into binary gives:
 
 ```text
 hex: 2    1    F    C    8    8    5    B
 bin: 0010 0001 1111 1100 1000 1000 0101 1011
 ```
 
-The low 10 bits are flags: `00 0101 1011`, i.e. `0x5B`, which matches `perm 0x5B`.
+The lowest 10 bits hold the permission flags: `00 0101 1011`, which is `0x5B` in hexadecimal—matching `perm 0x5B` at the end of the line.
 
-- `pa` is the physical address. Since PTE stores a physical page number (PPN), physical page base is obtained by removing low 10 flag bits and restoring page alignment.
+`pa` is the physical address. Because a PTE stores the physical page number (PPN) in the bits above the 10-bit flags field, we can obtain the starting physical address of the page by shifting `pte` right by 10 bits to strip off the permission bits, and then shifting left by 12 bits to restore the 4KB page alignment.
 
-For any `va`, the corresponding `pa` is:
+Given a specific `va`, we can compute its corresponding `pa` by combining the physical page's starting address with the 12-bit page offset:
 
 ```text
 PA = (PTE >> 10 << 12) | (VA & 0xFFF)
 ```
 
-xv6 provides the macro:
+xv6 provides a macro in `kernel/riscv.h` that implements this physical-page extraction:
 
-```h
+```c
 #define PTE2PA(pte) (((pte) >> 10) << 12)
 ```
 
-Comparing the first two rows, `va` differs by only `0x1000`, but `pa` jumps from `0x87F22000` to `0x87F1F000`. This confirms the lab note: xv6 does not map consecutive virtual pages to consecutive physical pages.
+Across the first two entries, `va` increases by only `0x1000`, yet `pa` jumps from `0x87F22000` to `0x87F1F000`. This illustrates what the lab description points out: xv6 does not map consecutive user virtual pages to contiguous physical memory, so their physical addresses are not sequential.
 
-> Permission flags from low to high bits are: `PTE_V`, `PTE_R`, `PTE_W`, `PTE_X`, `PTE_U`, `PTE_G`, `PTE_A`, `PTE_D`.
+> From the lowest bit upward, the PTE permission and status flags are `PTE_V`, `PTE_R`, `PTE_W`, `PTE_X`, `PTE_U`, `PTE_G`, `PTE_A`, and `PTE_D` (followed by the two reserved-for-software `RSW` bits in the 10-bit flags field, as shown below).
 
-![perm](2026-07-08%2022.28.10.png)
+![perm](./2026-07-08%2022.28.10.png)
 
-## Speed up system calls (easy)
+## Speed Up System Calls (easy)
 
-The goal is to establish a shared read-only region between user and kernel space so some system calls can avoid repeated user-kernel switching overhead.
-
-First, inspect `USYSCALL` in `memlayout.h`:
+The goal is to set up a read-only memory region shared between user space and the kernel so that certain system calls can avoid repeated user-to-kernel mode switches. Following the lab hints, start by inspecting the `USYSCALL` layout and data structure defined in `kernel/memlayout.h`:
 
 ```c
 #define TRAPFRAME (TRAMPOLINE - PGSIZE)
@@ -98,9 +97,9 @@ struct usyscall {
 #endif
 ```
 
-Its organization is similar to `trapframe`. The lab requires storing current process `pid` in this page, and user mode must only have read access.
+This structure is organized in much the same way as `trapframe`. The lab requires storing the current process's `pid` in this `usyscall` page and granting user mode read-only access so that no unnecessary permissions are exposed.
 
-Following the `trapframe` pattern in `kernel/proc.c`, add `usyscall` to `struct proc`:
+Following the same pattern used for `trapframe` in `kernel/proc.c`, add a `usyscall` pointer to `struct proc` in `kernel/proc.h`:
 
 ```c
 struct proc {
@@ -129,7 +128,7 @@ struct proc {
 };
 ```
 
-Initialize it in `allocproc()` (after PID allocation), similar to `trapframe`:
+Next, allocate and initialize the `usyscall` page inside `allocproc()` in `kernel/proc.c`, following the same pattern as `trapframe`. Note the ordering requirement: `p->pid` must be allocated via `allocpid()` before writing it into `p->usyscall->pid`:
 
 ```c
 static struct proc*
@@ -187,7 +186,7 @@ found:
 }
 ```
 
-Free it in cleanup:
+Correspondingly, release the `usyscall` page during process cleanup in `freeproc()`:
 
 ```c
 static void
@@ -213,7 +212,7 @@ freeproc(struct proc *p)
 }
 ```
 
-Then map `USYSCALL` in `proc_pagetable` (after trampoline mapping), with read-only user permission:
+Next, map the `USYSCALL` virtual address to its backing physical page in `proc_pagetable()`, which builds the user page table for a given process. Add the `USYSCALL` mapping immediately after `TRAMPOLINE`—making sure that if either the `USYSCALL` or the subsequent `TRAPFRAME` mapping fails, all previously created mappings and the page table itself are cleaned up properly. Take particular care with the permissions: grant only `PTE_R | PTE_U` so user mode can read the page without gaining write or execute access:
 
 ```c
 pagetable_t
@@ -259,7 +258,7 @@ proc_pagetable(struct proc *p)
 }
 ```
 
-Also update unmap in `proc_freepagetable`:
+Likewise, unmap the `USYSCALL` page when tearing down a process's page table in `proc_freepagetable()`:
 
 ```c
 void
@@ -272,17 +271,19 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
 }
 ```
 
-For the conceptual question ("what other calls can be sped up this way?"): frequent, read-only, quickly changing values are good candidates, e.g., time/ticks-like queries. If every read requires a kernel crossing, overhead accumulates significantly.
+Finally, consider the conceptual question posed by the lab: which other system calls could be sped up with this mechanism? Good candidates are frequently invoked, read-only system calls whose return values change often, such as querying the current time or system uptime (for example, `uptime()` in xv6, analogous to `time()` in Unix, where the tick count updates on every timer interrupt). If every query requires trapping into the kernel and returning to user space, that mode-switch overhead compounds significantly under high call frequency; reading the value directly from a shared read-only page eliminates the crossing altogether.
 
-## Print a page table (easy)
+## Print a Page Table (easy)
 
-The provided `vmprint` scaffold is in `kernel/vm.c`. `pagetable_t` is essentially a `uint64` pointer:
+First, locate the `vmprint` scaffold provided in `kernel/vm.c`. Its parameter has type `pagetable_t`, which is defined in `kernel/riscv.h` as a pointer to `uint64` (referencing an array of 512 PTEs):
 
 ```c
 typedef uint64 *pagetable_t; // 512 PTEs
 ```
 
-Output requirements: print root pagetable first (level 0), then print each deeper level with one more `" .."` prefix, up to 3 levels. Recursive DFS is straightforward. The lab also suggests `freewalk` as reference:
+According to the required output format, the first line prints the root `pagetable` address itself (level 0), and each deeper level adds another `" .."` prefix up to a maximum depth of three levels. Implementing this recursively with a depth-first traversal is straightforward. The lab also suggests referring to `freewalk()` and provides the following formatting hint:
+
+> Use `%p` in your `printf` calls to print out full 64-bit hex PTEs and addresses as shown in the example.
 
 ```c
 void
@@ -305,7 +306,7 @@ freewalk(pagetable_t pagetable)
 }
 ```
 
-Recursive implementation (print all valid entries at all levels):
+The recursive structure mirrors `freewalk()`, except that instead of rejecting leaf entries, we print every valid PTE across all levels:
 
 ```c
 #if defined(LAB_PGTBL) || defined(SOL_MMAP) || defined(SOL_COW)
@@ -348,17 +349,17 @@ vmprint(pagetable_t pagetable) {
 #endif
 ```
 
-Core logic:
+To summarize the traversal logic:
 
-- `(pte & PTE_V) == 0`: invalid entry, skip.
-- `(pte & (PTE_R|PTE_W|PTE_X)) == 0`: pointer to lower-level page table, recurse.
-- `child` virtual address comes from current level span plus index offset.
+- `(pte & PTE_V) == 0` indicates an invalid (unused) entry, which we skip.
+- `(pte & (PTE_R|PTE_W|PTE_X)) == 0` indicates an internal PTE pointing to a lower-level page table, so we recurse on `PTE2PA(pte)` in a depth-first traversal (DFS).
+- The trickiest part is computing each entry's starting virtual address `child` from `va`, `level`, and `i`: at each recursion depth, `span = 1ULL << PXSHIFT(3 - level)` computes the virtual address span covered by a single PTE at that level. Multiplying `span` by the entry's index `i` among the 512 PTEs and adding it to the parent's base virtual address `va` (`child = va + i * span`) yields the starting virtual address mapped by that entry.
 
-## Use superpages (moderate)/(hard)
+## Use Superpages (moderate/hard)
 
-Superpages reduce PTE count and page-table memory overhead, and may improve access efficiency by covering larger address ranges with one entry.
+The motivation behind superpages is that page tables themselves consume physical memory. Managing large memory regions solely with ordinary 4KB pages requires many PTEs spread across a multi-level page-table hierarchy, which increases memory overhead and hurts address-translation efficiency. With superpages, a single PTE covers a much larger contiguous range (2MB), eliminating the need to maintain numerous lower-level PTEs, reducing storage overhead, and improving access efficiency.
 
-Start with macros/constants in `kernel/riscv.h`:
+First, locate the superpage constants and macros in `kernel/riscv.h`, and define the number of superpages to reserve:
 
 ```c
 #ifdef LAB_PGTBL
@@ -367,7 +368,7 @@ Start with macros/constants in `kernel/riscv.h`:
 #define SUPERPGROUNDUP(sz)  (((sz)+SUPERPGSIZE-1) & ~(SUPERPGSIZE-1))
 ```
 
-In `kernel/kalloc.c`, create a dedicated freelist for superpages, and reserve some 2MB-aligned physical regions before normal page allocation:
+Next, in `kernel/kalloc.c`, define a dedicated allocator structure (`supermem`) modeled on `kmem`, and carve out a 2MB-aligned region of physical memory for superpages before handing the remaining RAM to the normal 4KB allocator:
 
 ```c
 struct {
@@ -407,9 +408,9 @@ kinit()
 }
 ```
 
-`end` is rounded up to nearest 2MB boundary via `SUPERPGROUNDUP`. The small gap before that boundary is still reused for normal pages, not wasted.
+The initialization logic proceeds in three steps. First, `end` is rounded up to the nearest 2MB boundary via `SUPERPGROUNDUP`; the small unaligned gap between `end` and `pgstart` is not wasted—it is passed to `freerange()` so it can still serve ordinary 4KB allocations. Next, `kinit()` carves out `SUPERPGAMOUNT` contiguous 2MB superpages starting at `pgstart` and links them onto `supermem.freelist`. Finally, all remaining physical memory from `p` up to `PHYSTOP` is handed to `freerange()` for normal 4KB allocation.
 
-Implement `superfree` / `superalloc` analogous to `kfree` / `kalloc`:
+Now implement `superfree()` and `superalloc()` as the 2MB counterparts to `kfree()` and `kalloc()`:
 
 ```c
 void
@@ -448,14 +449,16 @@ superalloc(void)
 }
 ```
 
-Expose declarations in `kernel/defs.h`:
+Declare both functions in `kernel/defs.h` so other kernel files (such as `kernel/vm.c`) can call them:
 
 ```c
 void*           superalloc(void);
 void            superfree(void *);
 ```
 
-Tracing from `sys_sbrk` to `growproc`, actual allocation/free work happens in `uvmalloc` / `uvmdealloc`. Extend `uvmalloc` to choose superpage allocation when range is aligned and large enough:
+For the core superpage implementation, the lab hints suggest starting at `sys_sbrk` in `kernel/sysproc.c`, which handles the `sbrk` system call. Following its call path leads to `growproc()`, which in turn delegates allocation and deallocation to `uvmalloc()` and `uvmdealloc()` in `kernel/vm.c`.
+
+Starting with `uvmalloc()`, extend the existing allocation loop with a superpage branch: whenever the current virtual address `a` is 2MB-aligned (`a == SUPERPGROUNDDOWN(a)`) and at least `SUPERPGSIZE` bytes remain to be allocated (`newsz - a >= SUPERPGSIZE`), allocate and map a 2MB superpage; otherwise, fall back to the original 4KB allocation path:
 
 ```c
 uint64
@@ -502,7 +505,9 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 }
 ```
 
-Add dedicated mapping helper and walker. Since superpages map at 2MB granularity, traversal only needs to stop at level-1 entries:
+To support superpages, add a dedicated mapping helper (`mapsuperpages`) along with a matching page-table walker (`superwalk`). Because a superpage maps physical memory at 2MB granularity, address translation traverses only two levels rather than the three levels used for ordinary 4KB pages:
+
+> Note that the `else` branch in `superwalk()` handles the case where an intermediate page-table page does not yet exist and must be allocated. Even when mapping 2MB superpages, every page-table page itself is still a standard 4KB page holding 512 PTEs, so allocating it with `kalloc()` and zeroing `PGSIZE` bytes is completely correct and should not be changed to `SUPERPGSIZE`.
 
 ```c
 // only used for handle super pages
@@ -563,9 +568,9 @@ mapsuperpages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm
 }
 ```
 
-`for(int level = 2; level > 1; level--)` effectively runs once (for level 2), then returns the level-1 PTE. In Sv39, level-1 leaf entries can represent 2MB mappings, so you do not descend to level 0 as with 4KB pages.
+> The loop `for(int level = 2; level > 1; level--)` in `superwalk()` executes only once (for `level = 2`) and then returns a pointer to the level-1 PTE. Under RISC-V's Sv39 paging scheme, a level-1 PTE can itself act as a leaf entry covering a 2MB region, so superpage translation stops after stepping from level 2 to level 1 instead of descending to level 0 as with 4KB pages.
 
-Then modify `uvmcopy()` and `uvmunmap()`:
+Next, update `uvmcopy()` and `uvmunmap()` to handle both 2MB superpages and regular 4KB pages:
 
 ```c
 int
@@ -669,7 +674,7 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 }
 ```
 
-When `sbrk` frees only part of a superpage (e.g., last 4096 bytes), the superpage must be demoted into regular pages:
+When `sbrk` frees only part of a superpage (for example, releasing the last 4096 bytes of a 2MB superpage), the entire superpage must be demoted into 512 regular 4KB pages before unmapping the requested portion. Add `superpg_demote()` to perform this conversion:
 
 ```c
 int
@@ -716,26 +721,28 @@ superpg_demote(pagetable_t pagetable, uint64 va)
 }
 ```
 
-Finally, fix the provided `SUPERPGROUNDDOWN` macro. The original definition has a boundary bug:
+As a final step, fix a boundary bug in the starter definition of `SUPERPGROUNDDOWN` in `kernel/riscv.h`.
 
-```h
+The provided macro computes `SUPERPGROUNDUP(sz) - SUPERPGSIZE`: it first rounds `sz` up to the next `SUPERPGSIZE` boundary and then subtracts a full 2MB. That works when `sz` is not aligned to `SUPERPGSIZE`, because rounding up advances to the next boundary and subtracting `SUPERPGSIZE` lands back on the preceding boundary. However, when `sz` is already aligned (for example, exactly 2MB, or `0x200000`), `SUPERPGROUNDUP(sz)` returns it unchanged, and subtracting `SUPERPGSIZE` overshoots by an entire 2MB superpage instead of preserving the aligned boundary:
+
+```text
 SUPERPGROUNDDOWN(sz) = SUPERPGROUNDUP(sz) - SUPERPGSIZE
 
 Step 1: SUPERPGROUNDUP(0x200000)
 = (0x200000 + 0x200000 - 1) & ~(0x200000 - 1)
 = 0x3FFFFF & ~0x1FFFFF
-= 0x200000        // already aligned
+= 0x200000        // already aligned, so rounding up returns the same address
 
 Step 2:
 = 0x200000 - 0x200000
-= 0x0             // wrong, expected 0x200000
+= 0x0             // wrong! expected 0x200000
 ```
 
-Use direct bit masking for round-down:
+Replace the macro with a direct bitmask that clears the low 21 bits:
 
-```h
+```c
 #ifdef LAB_PGTBL
-#define SUPERPGAMOUNT 16 // assume we only need 5 super page table
+#define SUPERPGAMOUNT 16 // assume we only need 16 super page table
 #define SUPERPGSIZE (2 * (1 << 20)) // bytes per page
 #define SUPERPGROUNDUP(sz)  (((sz)+SUPERPGSIZE-1) & ~(SUPERPGSIZE-1))
 // the following is the given one, this will delete one more super page size
@@ -746,9 +753,9 @@ Use direct bit masking for round-down:
 #endif
 ```
 
-## Full Lab 3 test
+## Lab 3 Full Test
 
-After implementing all parts, run the full grader:
+After completing all exercises, run the full Lab 3 grading script to verify correctness:
 
 ```sh
 ./grade-lab-pgtbl
